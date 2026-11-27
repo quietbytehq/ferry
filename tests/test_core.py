@@ -217,3 +217,15 @@ def test_windows_vm_params():
     assert p["ostype"] == "win10" and p["balloon"] == 0 and p["cpu"] == "host" and p["onboot"] == 1
     assert p["tpmstate0"] == "local-lvm:1,version=v2.0"
     assert disk_opts("sata") == ",discard=on,ssd=1" and disk_opts("scsi").endswith(",iothread=1")
+
+
+def test_host_health_checks():
+    from ferry.hosthealth import checks
+
+    res = {c.name.split(": ")[1]: c.status for c in checks(
+        {"kvm": "yes", "gov": "powersave", "swappiness": "60", "zfs": "yes", "memtotal": str(64 * GiB),
+         "arcmax": "0", "arcsize": str(GiB), "updates": "3", "pve": "pve-manager/9.1"}, "pve1")}
+    assert res == {"virtualization": OK, "CPU governor": WARN, "swappiness": WARN, "ZFS ARC": WARN, "updates": WARN}
+    res = {c.name.split(": ")[1]: c.status for c in checks({"kvm": "no", "gov": "performance", "swappiness": "10",
+                                                            "zfs": "no", "updates": "0"}, "pve1")}
+    assert res == {"virtualization": FAIL, "CPU governor": OK, "swappiness": OK, "updates": OK}

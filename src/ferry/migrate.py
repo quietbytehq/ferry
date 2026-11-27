@@ -195,6 +195,10 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
         return
     spath = dst.storage_path(opt.storage)
     same_fs = bool(spath) and dst.ssh.device_of(spath) == dst.ssh.device_of(dst.staging_dir)
+    from . import hosthealth
+
+    health = hosthealth.parse(dst.ssh.run(hosthealth.PROBE, check=False, timeout=60).stdout)
+    pf.add(*hosthealth.checks(health, dst.node))
     pf.add(*space_checks(spec, SpaceInputs(
         target_free=int(st.get("avail", pool.free_bytes)), staging_free=staging_free, same_filesystem=same_fs,
         keep_staging=opt.keep_staging, margin=opt.margin, thin_target=pool.kind in THIN_TYPES, use_used_size=opt.use_used_size,

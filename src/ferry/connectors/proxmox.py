@@ -252,14 +252,15 @@ class ProxmoxConnector(Connector):
             time.sleep(5)
         raise TimeoutError(f"VM {vmid} did not shut down within {timeout}s")
 
-    def agent_exec(self, vmid: int, command: list[str], timeout: int = 120) -> str:
+    def agent_exec(self, vmid: int, command: list[str], timeout: int = 120, with_code: bool = False):
         q = self.api.nodes(self.node).qemu(vmid).agent
         pid = q.exec.post(command=command)["pid"]
         deadline = time.time() + timeout
         while time.time() < deadline:
             st = q("exec-status").get(pid=pid)
             if st.get("exited"):
-                return (st.get("out-data") or "") + (st.get("err-data") or "")
+                out = (st.get("out-data") or "") + (st.get("err-data") or "")
+                return (int(st.get("exitcode", 0)), out) if with_code else out
             time.sleep(2)
         raise TimeoutError(f"guest command {command[0]} did not finish")
 

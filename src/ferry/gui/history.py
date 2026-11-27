@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QDialogButtonBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 import time
 
@@ -28,16 +28,16 @@ from .widgets import card, cell, checks_table, fill_checks, page_header, table
 RESULT_COL = {"success": GREEN, "failed": RED, "aborted": AMBER, "cancelled": AMBER}
 
 
-def job_switch(ep, node, vmid, events=None):
+def job_switch(ep, node, vmid, tweaks, remove_tools, events=None):
     with connect(ep) as c:
         c.set_node(node)
-        return switch_to_virtio(c, int(vmid), events)
+        return switch_to_virtio(c, int(vmid), events, tweaks=tweaks, remove_vmware_tools=remove_tools)
 
 
 class VirtioDialog(QDialog):
     """Runs the VirtIO switch-over and shows its progress."""
 
-    def __init__(self, parent, report: dict, ep):
+    def __init__(self, parent, report: dict, ep, tweaks: bool = True, remove_tools: bool = True):
         super().__init__(parent)
         self.setWindowTitle(f"Switch {report['vm']} to VirtIO")
         self.setMinimumSize(620, 420)
@@ -63,10 +63,11 @@ class VirtioDialog(QDialog):
         row.addStretch()
         row.addWidget(self.close_btn)
         lay.addLayout(row)
-        t = workers.start(job_switch, ep, report.get("node"), report["vmid"], on_done=self._done, on_error=self._err,
-                          with_events=True)
+        t = workers.start(job_switch, ep, report.get("node"), report["vmid"], tweaks, remove_tools,
+                          on_done=self._done, on_error=self._err, with_events=True)
         t.signals.stage.connect(self._stage)
-        t.signals.log.connect(lambda m, lvl: self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {m}"))
+        t.signals.log.connect(lambda m, lvl: self.log.appendPlainText(
+            f"{time.strftime('%H:%M:%S')}  {({'ok': '✔ ', 'warn': '! ', 'error': '✘ '}).get(lvl, '• ')}{m}"))
 
     def _stage(self, text):
         self.stage.setText(text)
@@ -206,14 +207,37 @@ class HistoryPage(QWidget):
         if not ep:
             QMessageBox.warning(self, "Connection missing", f"The Proxmox connection '{r.get('dest_endpoint')}' no longer exists.")
             return
-        msg = (f"Switch VM {r['vmid']} ({r['vm']}) on {r.get('node')} to VirtIO?\n\n"
-               "Before you continue: the VM must be running, and inside Windows you must have run "
-               "virtio-win-guest-tools.exe from the CD drive.\n\n"
-               "Ferry checks the drivers through the guest agent, shuts Windows down, moves the disks to VirtIO SCSI "
-               "and the network to VirtIO, then boots it. If Windows doesn't come back, the old settings are restored.")
-        if QMessageBox.question(self, "Switch to VirtIO", msg) != QMessageBox.Yes:
+        ask = QDialog(self)
+        ask.setWindowTitle("Switch to VirtIO")
+        ask.setMinimumWidth(560)
+        text = QLabel(
+            f"<b>Switch VM {r['vmid']} ({r['vm']}) on {r.get('node')} to VirtIO?</b><br><br>"
+            "Before you continue, the VM must be running and you must have run "
+            "<b>virtio-win-guest-tools.exe</b> from the CD drive inside Windows.<br><br>"
+            "Ferry checks the drivers through the guest agent, shuts Windows down, moves the disks to VirtIO SCSI and the "
+            "network to VirtIO, then boots it. If Windows doesn't come back, the old settings are restored.")
+        text.setWordWrap(True)
+        cb_tweaks = QCheckBox("Also set High performance power plan and turn off hibernation / fast startup")
+        cb_tweaks.setChecked(True)
+        cb_tools = QCheckBox("Also uninstall VMware Tools")
+        cb_tools.setChecked(True)
+        note = QLabel("Newer VMware Tools versions sometimes refuse to uninstall outside VMware; Ferry then tells you "
+                      "and you remove it by hand. Nothing else is affected.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        go = bb.addButton("Switch to VirtIO", QDialogButtonBox.AcceptRole)
+        go.setObjectName("primary")
+        bb.accepted.connect(ask.accept)
+        bb.rejected.connect(ask.reject)
+        al = QVBoxLayout(ask)
+        al.setContentsMargins(22, 20, 22, 16)
+        al.setSpacing(10)
+        for wdg in (text, cb_tweaks, cb_tools, note, bb):
+            al.addWidget(wdg)
+        if ask.exec() != QDialog.Accepted:
             return
-        dlg = VirtioDialog(self, r, ep)
+        dlg = VirtioDialog(self, r, ep, cb_tweaks.isChecked(), cb_tools.isChecked())
         dlg.exec()
         if dlg.ok:
             r["virtio"] = "switched"

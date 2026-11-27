@@ -63,6 +63,10 @@ Then open **Ferry** from your app menu. AppImage, .deb and snap packages (snap n
 - **Proxmox VE (single node or cluster):** API access (`root@pam`) plus key-based SSH as root to every node you migrate to (`ssh-copy-id root@<node-ip>`). Ferry checks the chosen node is online, the cluster has quorum, the node has enough CPU and RAM, and the storage (local, NFS/NAS ...) is active on that node. On NFS and other file storages, disks are stored as qcow2 so snapshots work.
 - **Hyper-V:** PowerShell remoting (`Enable-PSRemoting -Force`), file sharing with the admin shares (`C$`, `D$`), and a local administrator account. Ferry checks logical CPUs, free and total RAM, the virtual switch, free space on the chosen volume (disks plus one temporary full-size copy), and that the VM name and folder are free. BIOS VMs become Generation 1 and UEFI VMs Generation 2. Old guests (Windows 2000/2003/XP, RHEL ≤ 5 …) get a legacy network adapter and IDE disks so they boot without integration services.
 
+### Proxmox host health check
+
+Part of the pre-flight checks, read-only. Ferry never changes your hosts. For the target node it reports VT-x/AMD-V (KVM), CPU governor, swappiness, ZFS ARC cap and pending updates, each with the exact command to fix it.
+
 ### How copies are verified
 
 | Route | Checks |
@@ -88,6 +92,8 @@ A migrated Windows VM has no VirtIO drivers yet, so switching it straight to Vir
 1. Boot the VM and run `virtio-win-guest-tools.exe` from the CD drive inside Windows.
 2. Click **Switch to VirtIO…**. Ferry confirms through the guest agent that `vioscsi` and `netkvm` are installed, shuts Windows down, moves the disks to VirtIO SCSI single (IO thread, discard, SSD) and the network to VirtIO with multiqueue (keeping the MAC), removes the temporary disk, ejects the ISO, and boots.
 3. If Windows doesn't come back within 5 minutes, the previous SATA/e1000e configuration is restored and the VM restarted.
+
+At the same step Ferry can also, through the guest agent: set the **High performance** power plan, turn off **hibernation and fast startup**, and **uninstall VMware Tools** (newer VMware Tools sometimes refuse to uninstall outside VMware; Ferry then says so and you remove it by hand).
 
 Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays on SATA/e1000e, since current virtio-win drivers don't support it. Remove VMware Tools once the VM runs on Proxmox. On NFS, Ferry uses qcow2 (snapshots work). Choose **raw** for more speed if you don't need snapshots.
 

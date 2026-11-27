@@ -125,6 +125,56 @@ def drivers_installed(dst, vmid: int) -> tuple[bool, str]:
     return not missing, ("vioscsi and netkvm drivers present" if not missing else f"missing driver(s): {', '.join(missing)}")
 
 
+HIGH_PERF = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+
+# Finds VMware Tools in the uninstall registry and removes it silently. Newer VMware Tools
+# packages may refuse to uninstall outside VMware; that is reported, not forced.
+REMOVE_VMWARE_TOOLS_PS = r"""
+$keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$t = Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'VMware Tools*' } | Select-Object -First 1
+if (-not $t) { 'NOTFOUND'; exit 0 }
+$p = Start-Process msiexec.exe -ArgumentList "/x $($t.PSChildName) /qn /norestart REBOOT=ReallySuppress" -Wait -PassThru
+'EXIT=' + $p.ExitCode
+"""
+
+
+def windows_tweaks(dst, vmid: int, ev: Events, remove_vmware_tools: bool, power: bool = True) -> list[str]:
+    """In-guest settings from the performance list, run through the guest agent. Returns a summary."""
+    done = []
+    steps = [
+        ("High performance power plan", ["powercfg.exe", "/setactive", HIGH_PERF]),
+        ("Hibernation and fast startup off", ["powercfg.exe", "/h", "off"]),
+    ] if power else []
+    for label, cmd in steps:
+        try:
+            code, out = dst.agent_exec(vmid, cmd, timeout=60, with_code=True)
+            if code == 0:
+                done.append(label)
+                ev.log(f"Windows: {label}", "ok")
+            else:
+                ev.log(f"Windows: {label} failed ({out.strip()[:120]})", "warn")
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"Windows: {label} failed ({e})", "warn")
+    if remove_vmware_tools:
+        ev.stage("Removing VMware Tools inside Windows")
+        try:
+            code, out = dst.agent_exec(vmid, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                              REMOVE_VMWARE_TOOLS_PS], timeout=900, with_code=True)
+            out = out.strip()
+            if "NOTFOUND" in out:
+                done.append("VMware Tools not installed")
+                ev.log("Windows: VMware Tools not found (already removed)", "ok")
+            elif re.search(r"EXIT=(0|3010|1641)\b", out):
+                done.append("VMware Tools removed")
+                ev.log("Windows: VMware Tools uninstalled (finishes on the next reboot)", "ok")
+            else:
+                ev.log("Windows: VMware Tools could not be uninstalled automatically "
+                       f"({out[-120:]}). Newer VMware Tools refuse to uninstall outside VMware; remove it manually.", "warn")
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"Windows: VMware Tools removal failed ({e})", "warn")
+    return done
+
+
 def plan_switch(cfg: dict, cpus: int) -> tuple[dict, list[str], str | None]:
     """Work out the new config. Returns (changes, keys_to_delete, new_boot)."""
     changes: dict = {"scsihw": "virtio-scsi-single"}
@@ -170,7 +220,8 @@ def plan_switch(cfg: dict, cpus: int) -> tuple[dict, list[str], str | None]:
     return changes, delete, new_boot
 
 
-def switch_to_virtio(dst, vmid: int, ev: Events, boot_timeout: int = 300) -> str:
+def switch_to_virtio(dst, vmid: int, ev: Events, boot_timeout: int = 300, tweaks: bool = True,
+                     remove_vmware_tools: bool = False) -> str:
     ev.stage("Checking the guest agent and VirtIO drivers inside Windows")
     if dst.status(vmid) != "running" or not dst.agent_ping(vmid):
         raise RuntimeError("The VM must be running with the QEMU guest agent responding. Start it, run "
@@ -179,6 +230,11 @@ def switch_to_virtio(dst, vmid: int, ev: Events, boot_timeout: int = 300) -> str
     if not ok:
         raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
     ev.log(detail, "ok")
+
+    tweaked = []
+    if tweaks or remove_vmware_tools:
+        ev.stage("Applying Windows settings through the guest agent")
+        tweaked = windows_tweaks(dst, vmid, ev, remove_vmware_tools, power=tweaks)
 
     before = dst.config(vmid)
     cpus = int(before.get("cores", 1)) * int(before.get("sockets", 1))
@@ -205,7 +261,8 @@ def switch_to_virtio(dst, vmid: int, ev: Events, boot_timeout: int = 300) -> str
         if dst.agent_ping(vmid):
             desc = after.get("description", "")
             dst.set_config(vmid, description=re.sub(rf"\n?{MARKER}=\S*", "", desc).strip() + "\nSwitched to VirtIO by Ferry")
-            return "Windows booted on VirtIO SCSI and VirtIO network"
+            extra = f" ({', '.join(tweaked)})" if tweaked else ""
+            return f"Windows booted on VirtIO SCSI and VirtIO network{extra}"
         time.sleep(10)
 
     ev.stage("Windows did not come back: restoring the previous configuration")
