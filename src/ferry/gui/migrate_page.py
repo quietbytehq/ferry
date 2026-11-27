@@ -6,14 +6,15 @@ import time
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QFrame, QScrollArea, QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import config as cfg
 from ..connectors import connect
 from ..migrate import Options, plan, run
-from ..models import VMSpec, human
+from ..models import OSFamily, VMSpec, human
+from ..winopt import WinProfile, virtio_supported, windows_ostype
 from . import workers
 from .style import GREEN, MUTED, RED
 from .widgets import Banner, card, cell, checks_table, fill_checks, page_header, table
@@ -231,13 +232,18 @@ class MigratePage(QWidget):
         self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux)", None)
         for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
             self.nic_model.addItem(n, n)
+        self.disk_fmt = QComboBox()
+        self.disk_fmt.addItem("Automatic (qcow2 on NFS/file storage: snapshots work)", None)
+        self.disk_fmt.addItem("raw (faster on NFS, but no snapshots)", "raw")
         self.hv_nic = QComboBox()
         self.hv_nic.addItem("Automatic (legacy adapter for old guests)", None)
         self.hv_nic.addItem("Synthetic (needs integration services)", False)
         self.hv_nic.addItem("Legacy (works without drivers, 100 Mbit)", True)
         self.dest_banner = Banner()
-        for c in (self.dst_combo, self.node_combo, self.storage_combo, self.bridge_combo, self.disk_bus, self.nic_model, self.hv_nic):
-            c.setMinimumWidth(240)
+        for c in (self.dst_combo, self.node_combo, self.storage_combo, self.bridge_combo, self.disk_bus, self.nic_model, self.hv_nic,
+                  self.disk_fmt):
+            c.setMinimumWidth(200)
+            c.setMinimumContentsLength(16)
             c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
 
         self.dest_form = f1 = QFormLayout()
@@ -251,8 +257,40 @@ class MigratePage(QWidget):
         f1.addRow("Disk bus", self.disk_bus)
         f1.addRow("Network card", self.nic_model)
         f1.addRow("Network adapter", self.hv_nic)
+        f1.addRow("Disk format", self.disk_fmt)
         left = QWidget()
         left.setLayout(f1)
+
+        # Windows performance profile (Proxmox, Windows guests)
+        self.win_on = QCheckBox("Apply the Windows performance profile")
+        self.win_on.setChecked(True)
+        self.win_cpu = QComboBox()
+        self.win_cpu.addItem("x86-64-v2-AES (live-migratable everywhere)", "x86-64-v2-AES")
+        self.win_cpu.addItem("x86-64-v3 (newer CPUs)", "x86-64-v3")
+        self.win_cpu.addItem("host (fastest, same-CPU migration only)", "host")
+        self.win_onboot = QCheckBox("Start at boot")
+        self.win_onboot.setChecked(True)
+        self.win_tpm = QCheckBox("Add TPM 2.0 (UEFI VMs only)")
+        self.win_virtio = QCheckBox("Prepare VirtIO drivers (ISO + temporary disk)")
+        self.win_virtio.setChecked(True)
+        self.win_note = QLabel()
+        self.win_note.setObjectName("muted")
+        self.win_note.setWordWrap(True)
+        self.win_cpu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.win_cpu.setMinimumContentsLength(18)
+        cpu_row = QHBoxLayout()
+        cpu_row.addWidget(QLabel("CPU type"))
+        cpu_row.addWidget(self.win_cpu, 1)
+        wbox = QWidget()
+        wl = QVBoxLayout(wbox)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.addWidget(self.win_on)
+        wl.addLayout(cpu_row)
+        for cb in (self.win_onboot, self.win_tpm, self.win_virtio):
+            wl.addWidget(cb)
+        wl.addWidget(self.win_note)
+        self.win_on.toggled.connect(lambda on: [w.setEnabled(on) for w in (self.win_cpu, self.win_onboot, self.win_tpm, self.win_virtio)])
+        self.win_card = card(wbox, title="Windows on Proxmox")
 
         self.keep_mac = QCheckBox("Keep the same MAC addresses")
         self.keep_mac.setChecked(True)
@@ -292,13 +330,26 @@ class MigratePage(QWidget):
         g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(18)
         g.addWidget(self.dest_banner, 0, 0, 1, 2)
-        g.addWidget(card(left, title="Where to"), 1, 0)
-        g.addWidget(card(right, title="Options"), 1, 1)
-        g.setColumnStretch(0, 3)
-        g.setColumnStretch(1, 2)
+        g.addWidget(card(left, title="Where to"), 1, 0, Qt.AlignTop)
+        rc = QWidget()
+        rcl = QVBoxLayout(rc)
+        rcl.setContentsMargins(0, 0, 0, 0)
+        rcl.setSpacing(14)
+        rcl.addWidget(card(right, title="Options"))
+        rcl.addWidget(self.win_card)
+        rcl.addStretch()
+        g.addWidget(rc, 1, 1)
+        g.setColumnStretch(0, 1)
+        g.setColumnStretch(1, 1)
         g.setRowStretch(2, 1)
         self._dest_type = None
-        return w
+        scroll = QScrollArea()
+        scroll.setWidget(w)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
+        return scroll
 
     def _apply_dest_type(self, t):
         """Show the fields that make sense for this source/destination pair."""
@@ -310,6 +361,21 @@ class MigratePage(QWidget):
         f.setRowVisible(self.disk_bus, is_px)
         f.setRowVisible(self.nic_model, is_px)
         f.setRowVisible(self.hv_nic, is_hv)
+        f.setRowVisible(self.disk_fmt, is_px)
+        is_win = bool(self.spec and self.spec.os_family == OSFamily.WINDOWS)
+        self.win_card.setVisible(is_px and is_win)
+        if is_px and is_win:
+            ost = windows_ostype(self.spec.guest_id)
+            ok = virtio_supported(self.spec.guest_id)
+            self.win_virtio.setVisible(ok)
+            self.win_tpm.setVisible(self.spec.firmware.value == "uefi")
+            self.win_note.setText(
+                f"Detected {self.spec.guest_id or 'Windows'} → Proxmox OS type {ost}. The profile sets the OS type, guest agent, "
+                "fixed memory (no ballooning), discard + SSD emulation and the CPU type. Disks stay on SATA and the network on "
+                "e1000e so Windows boots without new drivers. "
+                + ("After migration, install the guest tools from the CD in Windows, then use 'Switch to VirtIO' on the "
+                   "History page for full speed." if ok else
+                   "VirtIO isn't offered for this Windows version (current drivers need Windows 10/11 or Server 2016+)."))
         f.labelForField(self.storage_combo).setText("Volume" if is_hv else "Storage")
         f.labelForField(self.bridge_combo).setText("Virtual switch" if is_hv else "Network bridge")
         self.keep_staging.setVisible(is_px)
@@ -386,6 +452,11 @@ class MigratePage(QWidget):
             verify_converted=self.verify_conv.isChecked(),
             boot_test=self.boot_test.isChecked(),
             rollback_on_fail=self.rollback.isChecked(),
+            disk_format=None if is_hv else self.disk_fmt.currentData(),
+            win=None if (is_hv or not self.win_on.isChecked()) else WinProfile(
+                enabled=True, cpu_type=self.win_cpu.currentData(), onboot=self.win_onboot.isChecked(),
+                add_tpm=self.win_tpm.isChecked() and self.win_tpm.isVisible(),
+                prepare_virtio=self.win_virtio.isChecked() and self.win_virtio.isVisible()),
         )
 
     def _route_ok(self) -> bool:
@@ -546,7 +617,9 @@ class MigratePage(QWidget):
             self.bar.setValue(1000)
             self.stage_lbl.setText("Done")
             where = f"VM {rep.vmid}" if isinstance(rep.vmid, int) else f"Hyper-V VM in {rep.vmid}"
-            self.run_banner.show_msg("ok", f"{rep.vm} migrated as {where} and verified. Boot test: {rep.boot}")
+            extra = (" Next: in Windows run virtio-win-guest-tools.exe from the CD drive, then use 'Switch to VirtIO' on the History page."
+                     if rep.virtio == "prepared" else "")
+            self.run_banner.show_msg("ok", f"{rep.vm} migrated as {where} and verified. Boot test: {rep.boot}.{extra}")
         elif rep.result == "cancelled":
             self.stage_lbl.setText("Cancelled")
             self.run_banner.show_msg("warn", "Migration cancelled. " + ("The half-built VM was removed." if self.rollback.isChecked() else ""))

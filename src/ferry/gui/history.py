@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget,
+)
+import time
+
+from .. import config as cfg
+from ..connectors import connect
+from ..winopt import switch_to_virtio
+from . import workers
+from .widgets import Banner
 
 from ..migrate import REPORT_DIR
 from ..models import human
@@ -16,6 +26,67 @@ from .style import AMBER, GREEN, MUTED, RED
 from .widgets import card, cell, checks_table, fill_checks, page_header, table
 
 RESULT_COL = {"success": GREEN, "failed": RED, "aborted": AMBER, "cancelled": AMBER}
+
+
+def job_switch(ep, node, vmid, events=None):
+    with connect(ep) as c:
+        c.set_node(node)
+        return switch_to_virtio(c, int(vmid), events)
+
+
+class VirtioDialog(QDialog):
+    """Runs the VirtIO switch-over and shows its progress."""
+
+    def __init__(self, parent, report: dict, ep):
+        super().__init__(parent)
+        self.setWindowTitle(f"Switch {report['vm']} to VirtIO")
+        self.setMinimumSize(620, 420)
+        self.report, self.ok = report, False
+        self.stage = QLabel("Starting…")
+        self.stage.setObjectName("sectiontitle")
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        self.bar = bar
+        self.banner = Banner()
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setEnabled(False)
+        self.close_btn.clicked.connect(self.accept)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.addWidget(self.stage)
+        lay.addWidget(bar)
+        lay.addWidget(self.banner)
+        lay.addWidget(self.log, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self.close_btn)
+        lay.addLayout(row)
+        t = workers.start(job_switch, ep, report.get("node"), report["vmid"], on_done=self._done, on_error=self._err,
+                          with_events=True)
+        t.signals.stage.connect(self._stage)
+        t.signals.log.connect(lambda m, lvl: self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {m}"))
+
+    def _stage(self, text):
+        self.stage.setText(text)
+        self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def _finish(self):
+        self.bar.setRange(0, 1)
+        self.bar.setValue(1)
+        self.close_btn.setEnabled(True)
+
+    def _done(self, msg):
+        self.ok = True
+        self.stage.setText("Done")
+        self.banner.show_msg("ok", f"{msg}. The ISO is ejected and the temporary disk removed.")
+        self._finish()
+
+    def _err(self, e):
+        self.stage.setText("Not switched")
+        self.banner.show_msg("fail", e)
+        self._finish()
 
 
 class HistoryPage(QWidget):
@@ -26,9 +97,15 @@ class HistoryPage(QWidget):
         refresh.clicked.connect(self.reload)
         folder = QPushButton("Open reports folder")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(REPORT_DIR))))
+        self.virtio_btn = QPushButton("Switch to VirtIO…")
+        self.virtio_btn.setObjectName("primary")
+        self.virtio_btn.setEnabled(False)
+        self.virtio_btn.setToolTip("For Windows VMs migrated to Proxmox with VirtIO preparation, after the guest tools are installed")
+        self.virtio_btn.clicked.connect(self._switch)
         btns = QWidget()
         bl = QHBoxLayout(btns)
         bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.virtio_btn)
         bl.addWidget(folder)
         bl.addWidget(refresh)
 
@@ -95,8 +172,14 @@ class HistoryPage(QWidget):
         if not rows:
             return
         r = self.reports[self.list.item(rows[0].row(), 0).data(Qt.UserRole)]
+        self._cur = r
+        self.virtio_btn.setEnabled(r.get("result") == "success" and r.get("virtio") == "prepared")
         self.detail_title.setText(f"{r.get('vm')}  →  {r.get('destination')}")
         bits = [f"Result: {r.get('result')}", f"Boot test: {r.get('boot')}", f"Finished: {r.get('finished', '').replace('T', ' ')}"]
+        if r.get("virtio") == "prepared":
+            bits.append("VirtIO: drivers attached. Install virtio-win-guest-tools.exe from the CD in Windows, then click 'Switch to VirtIO…'")
+        elif r.get("virtio") == "switched":
+            bits.append("VirtIO: switched (VirtIO SCSI disks, VirtIO network)")
         if r.get("error"):
             bits.append(f"Error: {r['error']}")
         bits.append(f"Report file: {r['_path']}")
@@ -112,3 +195,31 @@ class HistoryPage(QWidget):
                 self.disks.setItem(i, c, it)
         self.disks.setMaximumHeight(46 + 36 * max(1, len(r.get("disks", []))))
         fill_checks(self.checks, [SimpleNamespace(**c) for c in r.get("preflight", [])])
+
+
+    def _switch(self):
+        r = getattr(self, "_cur", None)
+        if not r:
+            return
+        eps = cfg.load()
+        ep = eps.get(r.get("dest_endpoint", ""))
+        if not ep:
+            QMessageBox.warning(self, "Connection missing", f"The Proxmox connection '{r.get('dest_endpoint')}' no longer exists.")
+            return
+        msg = (f"Switch VM {r['vmid']} ({r['vm']}) on {r.get('node')} to VirtIO?\n\n"
+               "Before you continue: the VM must be running, and inside Windows you must have run "
+               "virtio-win-guest-tools.exe from the CD drive.\n\n"
+               "Ferry checks the drivers through the guest agent, shuts Windows down, moves the disks to VirtIO SCSI "
+               "and the network to VirtIO, then boots it. If Windows doesn't come back, the old settings are restored.")
+        if QMessageBox.question(self, "Switch to VirtIO", msg) != QMessageBox.Yes:
+            return
+        dlg = VirtioDialog(self, r, ep)
+        dlg.exec()
+        if dlg.ok:
+            r["virtio"] = "switched"
+            data = {k: v for k, v in r.items() if not k.startswith("_")}
+            try:
+                Path(r["_path"]).write_text(json.dumps(data, indent=2))
+            except OSError:
+                pass
+            self.reload()

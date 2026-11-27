@@ -30,6 +30,7 @@ from .models import OSFamily, VMSpec, human
 from .preflight import FAIL, OK, WARN, Check, PreflightResult, SpaceInputs, source_checks, space_checks
 from .transfer import SSHFileSink, relay
 from .vhd import footer
+from .winopt import WinProfile, describe as win_describe, disk_opts, prepare_virtio, virtio_supported, vm_params, windows_ostype
 
 THIN_TYPES = {"lvmthin", "zfspool", "rbd", "dir", "nfs", "cifs"}
 REPORT_DIR = Path.home() / ".local" / "share" / "ferry" / "reports"
@@ -55,6 +56,11 @@ class Options:
     boot_test: bool = False
     boot_timeout: int = 300
     rollback_on_fail: bool = True
+    disk_format: str | None = None    # Proxmox file storages: None = qcow2 (snapshots), or "raw" (faster)
+    win: WinProfile | None = None     # Windows performance profile (Proxmox)
+
+    def win_on(self, spec: VMSpec) -> bool:
+        return spec.os_family == OSFamily.WINDOWS and self.win is not None and self.win.enabled
 
     def bus_for(self, spec: VMSpec) -> str:
         return self.disk_bus or ("sata" if spec.os_family == OSFamily.WINDOWS else "scsi")
@@ -91,6 +97,11 @@ class Report:
     error: str = ""
     finished: str = ""
     path: str = ""
+    dest_endpoint: str = ""
+    node: str = ""
+    os_family: str = ""
+    guest_id: str = ""
+    virtio: str = ""          # "", "prepared" (ISO + temp disk attached), "switched"
 
     def save(self) -> Path:
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -173,7 +184,7 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
     if not st.get("active"):
         pf.add(Check("Destination storage", FAIL, f"{pool.name} ({pool.kind}) is not active on {dst.node} — is the NAS reachable/mounted?"))
         return
-    fmt = dst.disk_format(opt.storage)
+    fmt = _fmt(dst, opt)
     pf.add(Check("Destination storage", OK, f"{pool.name} ({pool.kind}{', shared' if pool.shared else ''}) active, "
                                             f"{human(int(st.get('avail', pool.free_bytes)))} free; disks stored as {fmt}"))
 
@@ -214,6 +225,40 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
         pf.add(Check("Windows drivers", WARN, "VirtIO selected: the guest needs VirtIO drivers installed first or it won't boot / have network"))
     if OLD_GUEST.search(spec.guest_id or ""):
         pf.add(Check("Old guest OS", WARN, f"{spec.guest_id}: use IDE/SATA disks and e1000 network for best compatibility"))
+    if opt.win_on(spec):
+        _plan_windows(dst, spec, opt, pf)
+
+
+def _fmt(dst, opt: Options) -> str:
+    auto = dst.disk_format(opt.storage)
+    return "raw" if (auto == "qcow2" and opt.disk_format == "raw") else auto
+
+
+def _plan_windows(dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> None:
+    w = opt.win
+    pf.add(Check("Windows performance profile", OK, win_describe(spec, w, opt.storage)))
+    if w.cpu_type == "host":
+        nodes = dst.nodes()
+        pf.add(Check("CPU type 'host'", WARN if len(nodes) > 1 else OK,
+                     "fastest, but live migration only works between nodes with the same CPU model" if len(nodes) > 1 else "fastest"))
+    if w.add_tpm and spec.firmware.value != "uefi":
+        pf.add(Check("TPM", WARN, "skipped: TPM needs a UEFI VM, this one boots with BIOS"))
+    if not w.prepare_virtio:
+        return
+    if not virtio_supported(spec.guest_id):
+        pf.add(Check("VirtIO drivers", WARN, f"not offered for {windows_ostype(spec.guest_id)}: current virtio-win supports Windows 10/11 "
+                                             "and Server 2016+; the VM stays on SATA and e1000e"))
+        return
+    stores, err = _safe("ISO storage", dst.iso_storages)
+    if err:
+        pf.add(err)
+        return
+    store = w.iso_storage or stores[0]
+    iso = dst.find_iso(store, "virtio-win")
+    pf.add(Check("VirtIO drivers", OK, f"{iso} will be attached with a temporary VirtIO disk; after migration, install the guest "
+                                       "tools in Windows, then use 'Switch to VirtIO' on the History page" if iso else
+                                       f"virtio-win.iso (~700 MB) will be downloaded to '{store}' on {dst.node} (the node needs internet), "
+                                       "then attached with a temporary VirtIO disk"))
 
 
 def hv_layout(spec: VMSpec, opt: Options) -> tuple[int, bool, list[tuple[str, int, int]]]:
@@ -406,9 +451,15 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
     ev.check_cancel()
     vmid = dst.next_vmid()
     rep.vmid = vmid
+    rep.dest_endpoint, rep.node = dst.ep.name, dst.node
+    rep.os_family, rep.guest_id = spec.os_family.value, spec.guest_id
+    win = opt.win_on(spec)
     ev.stage(f"Creating VM {vmid} ({spec.name}) on {dst.node}")
-    dst.create_vm(vmid, spec, opt.storage, opt.bridge, opt.nic_for(spec), opt.keep_mac)
-    fmt = dst.disk_format(opt.storage)
+    dst.create_vm(vmid, spec, opt.storage, opt.bridge, opt.nic_for(spec), opt.keep_mac,
+                  extra=vm_params(spec, opt.win, opt.storage) if win else None)
+    if win:
+        ev.log(f"Windows profile applied: {win_describe(spec, opt.win, opt.storage)}", "ok")
+    fmt = _fmt(dst, opt)
     bus = opt.bus_for(spec)
     first = None
     for i, disk in enumerate(spec.disks):
@@ -450,7 +501,7 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
         ev.stage(f"Importing {n} into {opt.storage} as {fmt}")
         dr.volume = dst.import_disk(vmid, staged, opt.storage, fmt)
         slot = f"{bus}{i}"
-        dst.attach_disk(vmid, slot, dr.volume)
+        dst.attach_disk(vmid, slot, dr.volume + (disk_opts(bus) if win else ""))
         first = first or slot
         ev.log(f"{disk.label}: imported as {dr.volume}, attached as {slot}")
 
@@ -466,6 +517,12 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
         dr.seconds = round(time.time() - t0, 1)
     if first:
         dst.set_boot(vmid, first)
+    if win and opt.win.prepare_virtio and virtio_supported(spec.guest_id):
+        ev.stage("Attaching virtio-win drivers and a temporary VirtIO disk")
+        iso = prepare_virtio(dst, vmid, opt.storage, opt.win, ev)
+        rep.virtio = "prepared"
+        ev.log(f"Attached {iso} and a 1 GiB temporary VirtIO disk. In Windows run virtio-win-guest-tools.exe from the CD, "
+               "then use 'Switch to VirtIO' on the History page", "ok")
     if opt.boot_test:
         rep.boot = _boot_test_proxmox(dst, vmid, opt.boot_timeout, ev)
 

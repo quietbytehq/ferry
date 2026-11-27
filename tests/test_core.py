@@ -174,3 +174,46 @@ RW 83886080 VMFS "dc01-flat.vmdk"
     assert v.disks[0].capacity_bytes == 40 * GiB
     assert v.disks[0].extra["extents"] == ["/vmfs/volumes/storage1/dc01/dc01-flat.vmdk"]
     assert v.nics[0].mac == "00:50:56:a1:22:33" and not v.warnings
+
+
+def test_windows_ostype_and_virtio_support():
+    from ferry.winopt import virtio_supported, windows_ostype
+
+    assert windows_ostype("winNetStandard") == "w2k3"
+    assert windows_ostype("windows2019srv_64Guest") == "win10"
+    assert windows_ostype("windows2019srvNext_64Guest") == "win11"
+    assert windows_ostype("windows7Server64Guest") == "win7"
+    assert windows_ostype("winLonghorn64Guest") == "w2k8"
+    assert virtio_supported("windows9Server64Guest") and not virtio_supported("winNetEnterprise")
+
+
+def test_plan_switch_moves_sata_to_virtio_scsi():
+    from ferry.winopt import plan_switch
+
+    cfg = {
+        "sata0": "freenas-nfs:104/vm-104-disk-1.qcow2,discard=on,ssd=1,size=80G",
+        "sata1": "freenas-nfs:104/vm-104-disk-2.qcow2,discard=on,ssd=1,size=200G",
+        "ide2": "freenas-nfs:iso/virtio-win.iso,media=cdrom",
+        "scsi30": "freenas-nfs:104/vm-104-disk-3.qcow2,iothread=1,size=1G",
+        "net0": "e1000e=00:50:56:A1:22:33,bridge=vmbr0",
+        "boot": "order=sata0",
+        "description": "Migrated by Ferry\nferry-virtio-temp=scsi30;cd=ide2",
+    }
+    changes, delete, boot = plan_switch(cfg, cpus=4)
+    assert changes["scsi0"] == "freenas-nfs:104/vm-104-disk-1.qcow2,size=80G,discard=on,ssd=1,iothread=1"
+    assert changes["scsi1"].startswith("freenas-nfs:104/vm-104-disk-2.qcow2")
+    assert changes["net0"] == "virtio=00:50:56:A1:22:33,bridge=vmbr0,queues=4"
+    assert changes["ide2"] == "none,media=cdrom"
+    assert set(delete) == {"sata0", "sata1", "scsi30"}
+    assert boot == "order=scsi0" and changes["scsihw"] == "virtio-scsi-single"
+
+
+def test_windows_vm_params():
+    from ferry.winopt import WinProfile, disk_opts, vm_params
+
+    spec = vm(40, os=OSFamily.WINDOWS)
+    spec.guest_id, spec.firmware = "windows2019srv_64Guest", Firmware.UEFI
+    p = vm_params(spec, WinProfile(add_tpm=True, cpu_type="host"), "local-lvm")
+    assert p["ostype"] == "win10" and p["balloon"] == 0 and p["cpu"] == "host" and p["onboot"] == 1
+    assert p["tpmstate0"] == "local-lvm:1,version=v2.0"
+    assert disk_opts("sata") == ",discard=on,ssd=1" and disk_opts("scsi").endswith(",iothread=1")

@@ -71,9 +71,25 @@ Then open **Ferry** from your app menu. AppImage, .deb and snap packages (snap n
 | ESXi API → Proxmox | size; imported disk = copy (`qemu-img compare`); optional hash on the ESXi host |
 | any → Hyper-V | SHA-256 while streaming = SHA-256 of the file on the host; VHDX content (read-only mount) = source |
 
-### Windows guests
+### Windows guests on Proxmox
 
-Windows doesn't include VirtIO drivers, so by default Ferry attaches Windows disks on **SATA** with an **e1000e** NIC, which boot without extra drivers. After the first boot, install the VirtIO drivers and the QEMU guest agent, then switch to VirtIO SCSI and VirtIO net for better speed. Remove VMware Tools once the VM is running on Proxmox.
+A migrated Windows VM has no VirtIO drivers yet, so switching it straight to VirtIO disks would stop it booting (INACCESSIBLE_BOOT_DEVICE). Ferry does it in two safe steps.
+
+**1. At migration: the Windows performance profile** (on by default, can be turned off)
+- correct Proxmox OS type from the VMware guest ID (win11, win10, win8, win7, w2k8, w2k3, wxp, w2k), which turns on Hyper-V enlightenments and a local-time clock
+- QEMU guest agent on, fixed memory (ballooning off), standard VGA
+- discard + SSD emulation on every disk so Windows uses TRIM
+- CPU type: `x86-64-v2-AES` (live-migratable across the cluster), `x86-64-v3`, or `host` (fastest, same-CPU migration only)
+- start at boot, and optionally a TPM 2.0 for UEFI VMs
+- disks stay on SATA and the network on e1000e, so Windows boots without new drivers
+- for Windows 10/11 and Server 2016+: the virtio-win ISO (downloaded once to the node's ISO storage if missing) and a 1 GiB temporary VirtIO SCSI disk are attached
+
+**2. After migration: Switch to VirtIO** (History page)
+1. Boot the VM and run `virtio-win-guest-tools.exe` from the CD drive inside Windows.
+2. Click **Switch to VirtIO…**. Ferry confirms through the guest agent that `vioscsi` and `netkvm` are installed, shuts Windows down, moves the disks to VirtIO SCSI single (IO thread, discard, SSD) and the network to VirtIO with multiqueue (keeping the MAC), removes the temporary disk, ejects the ISO, and boots.
+3. If Windows doesn't come back within 5 minutes, the previous SATA/e1000e configuration is restored and the VM restarted.
+
+Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays on SATA/e1000e, since current virtio-win drivers don't support it. Remove VMware Tools once the VM runs on Proxmox. On NFS, Ferry uses qcow2 (snapshots work). Choose **raw** for more speed if you don't need snapshots.
 
 ### Known limits (v0.1)
 

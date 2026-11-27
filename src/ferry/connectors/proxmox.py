@@ -161,7 +161,8 @@ class ProxmoxConnector(Connector):
     def next_vmid(self) -> int:
         return int(self.api.cluster.nextid.get())
 
-    def create_vm(self, vmid: int, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool) -> None:
+    def create_vm(self, vmid: int, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool,
+                  extra: dict | None = None) -> None:
         params: dict = {
             "vmid": vmid,
             "name": re.sub(r"[^A-Za-z0-9.-]", "-", spec.name)[:63],
@@ -181,6 +182,7 @@ class ProxmoxConnector(Connector):
         for i, nic in enumerate(spec.nics):
             mac = f"={nic.mac}" if keep_mac and nic.mac else ""
             params[f"net{i}"] = f"{nic_model}{mac},bridge={bridge}"
+        params.update(extra or {})
         self.api.nodes(self.node).qemu.post(**params)
         self.wait_unlocked(vmid)
 
@@ -230,6 +232,65 @@ class ProxmoxConnector(Connector):
             return True
         except Exception:
             return False
+
+    # ---- config / agent / tasks -----------------------------------------------
+    def config(self, vmid: int) -> dict:
+        return self.api.nodes(self.node).qemu(vmid).config.get()
+
+    def set_config(self, vmid: int, **kw) -> None:
+        kw = {k: v for k, v in kw.items() if v is not None and v != ""}
+        if kw:
+            self.api.nodes(self.node).qemu(vmid).config.put(**kw)
+            self.wait_unlocked(vmid)
+
+    def shutdown(self, vmid: int, timeout: int = 300) -> None:
+        self.api.nodes(self.node).qemu(vmid).status.shutdown.post(timeout=timeout, forceStop=0)
+        deadline = time.time() + timeout + 30
+        while time.time() < deadline:
+            if self.status(vmid) == "stopped":
+                return
+            time.sleep(5)
+        raise TimeoutError(f"VM {vmid} did not shut down within {timeout}s")
+
+    def agent_exec(self, vmid: int, command: list[str], timeout: int = 120) -> str:
+        q = self.api.nodes(self.node).qemu(vmid).agent
+        pid = q.exec.post(command=command)["pid"]
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = q("exec-status").get(pid=pid)
+            if st.get("exited"):
+                return (st.get("out-data") or "") + (st.get("err-data") or "")
+            time.sleep(2)
+        raise TimeoutError(f"guest command {command[0]} did not finish")
+
+    def iso_storages(self) -> list[str]:
+        out = [s["storage"] for s in self.api.nodes(self.node).storage.get(enabled=1, content="iso")]
+        if not out:
+            raise RuntimeError(f"No storage on {self.node} allows ISO images")
+        return out
+
+    def find_iso(self, storage: str, prefix: str) -> str | None:
+        for item in self.api.nodes(self.node).storage(storage).content.get(content="iso"):
+            name = item["volid"].split("/")[-1]
+            if name.lower().startswith(prefix.lower()) and name.lower().endswith(".iso"):
+                return item["volid"]
+        return None
+
+    def download_iso(self, storage: str, url: str, filename: str) -> str:
+        return self.api.nodes(self.node).storage(storage)("download-url").post(content="iso", url=url, filename=filename)
+
+    def wait_task(self, upid: str, timeout: int = 3600, ev=None) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = self.api.nodes(self.node).tasks(upid).status.get()
+            if st.get("status") == "stopped":
+                if st.get("exitstatus") != "OK":
+                    raise RuntimeError(f"Proxmox task failed: {st.get('exitstatus')}")
+                return
+            if ev is not None and ev.is_cancelled():
+                raise RuntimeError("Cancelled by user")
+            time.sleep(3)
+        raise TimeoutError("Proxmox task timed out")
 
     def close(self) -> None:
         if self._ssh:
