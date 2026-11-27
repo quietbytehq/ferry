@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferry-v2v"
+version = "0.2.0"
+description = "Ferry: migrate virtual machines between VMware ESXi, Proxmox VE and Hyper-V, with pre-flight space checks and post-migration verification."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Quiet Byte", email = "quietbyte.2026@gmail.com" }]
+requires-python = ">=3.10"
+dependencies = [
+  "PySide6>=6.6",
+  "keyring>=24",
+  "pyvmomi>=8.0",
+  "proxmoxer>=2.0",
+  "requests>=2.31",
+  "paramiko>=3.0",
+  "pywinrm>=0.4.3",
+  "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.gui-scripts]
+ferry = "ferry.gui.app:main"
+
+[project.urls]
+Homepage = "https://github.com/quietbytehq/ferry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"ferry.gui" = ["ferry.svg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

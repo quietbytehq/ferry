@@ -1,0 +1,562 @@
+"""Migrate page: a four-step flow — choose VM, destination, checks, migrate."""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from .. import config as cfg
+from ..connectors import connect
+from ..migrate import Options, plan, run
+from ..models import VMSpec, human
+from . import workers
+from .style import GREEN, MUTED, RED
+from .widgets import Banner, card, cell, checks_table, fill_checks, page_header, table
+
+SUPPORTED_ROUTES = {("vmware", "proxmox")}
+STEPS = ["Choose VM", "Destination", "Checks", "Migrate"]
+
+
+# ---- background jobs (run in worker threads; each opens its own connections) ----
+def job_list_vms(ep):
+    with connect(ep) as c:
+        return c.list_vms()
+
+
+def job_dest_info(ep):
+    with connect(ep) as c:
+        bridges = c.bridges() if hasattr(c, "bridges") else []
+        return c.storage(), bridges, getattr(c, "node", "")
+
+
+def job_plan(src_ep, dst_ep, vm, opt):
+    with connect(src_ep) as src, connect(dst_ep) as dst:
+        return plan(src, dst, vm, opt)
+
+
+def job_migrate(src_ep, dst_ep, vm, opt, events=None):
+    with connect(src_ep) as src, connect(dst_ep) as dst:
+        rep = run(src, dst, vm, opt, events)
+    rep.save()
+    return rep
+
+
+class StepBar(QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.dots = []
+        for i, s in enumerate(STEPS):
+            d = QLabel(f"{i + 1}  {s}")
+            d.setObjectName("stepdot")
+            self.dots.append(d)
+            lay.addWidget(d)
+            if i < len(STEPS) - 1:
+                sep = QLabel("—")
+                sep.setObjectName("muted")
+                lay.addWidget(sep)
+        lay.addStretch()
+
+    def set(self, idx):
+        for i, d in enumerate(self.dots):
+            d.setProperty("active", "true" if i == idx else "false")
+            d.setProperty("done", "true" if i < idx else "false")
+            d.style().unpolish(d)
+            d.style().polish(d)
+
+
+class MigratePage(QWidget):
+    finished = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.endpoints: dict[str, cfg.Endpoint] = {}
+        self.vms: list[VMSpec] = []
+        self.spec: VMSpec | None = None
+        self.task = None
+        self.running = False
+
+        self.steps = StepBar()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_choose())
+        self.stack.addWidget(self._build_dest())
+        self.stack.addWidget(self._build_checks())
+        self.stack.addWidget(self._build_run())
+
+        self.back = QPushButton("Back")
+        self.next = QPushButton("Next")
+        self.next.setObjectName("primary")
+        self.back.clicked.connect(self._back)
+        self.next.clicked.connect(self._next)
+        nav = QHBoxLayout()
+        nav.addWidget(self.back)
+        nav.addStretch()
+        nav.addWidget(self.next)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 28, 32, 24)
+        lay.setSpacing(14)
+        lay.addWidget(page_header("Migrate a VM", "Ferry checks space on both sides first, copies the disks, then verifies every byte."))
+        lay.addWidget(self.steps)
+        lay.addWidget(self.stack, 1)
+        lay.addLayout(nav)
+        self._goto(0)
+
+    # ============================ step 1: choose VM ============================
+    def _build_choose(self):
+        self.src_combo = QComboBox()
+        self.src_combo.setMinimumWidth(260)
+        self.src_combo.currentIndexChanged.connect(self._load_vms)
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.clicked.connect(self._load_vms)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search VMs…")
+        self.search.textChanged.connect(self._filter)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Source"))
+        top.addWidget(self.src_combo)
+        top.addWidget(self.refresh_btn)
+        top.addStretch()
+        top.addWidget(self.search)
+
+        self.vm_table = table(["VM", "State", "vCPU", "Memory", "Firmware", "Disks", "Size", "Used", "Notes"], stretch_col=8)
+        self.vm_table.itemSelectionChanged.connect(self._vm_selected)
+        self.vm_table.doubleClicked.connect(lambda *_: self._next())
+        self.choose_banner = Banner()
+
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
+        lay.addWidget(self.choose_banner)
+        lay.addWidget(self.vm_table, 1)
+        return card(w)
+
+    def set_endpoints(self, endpoints: dict[str, cfg.Endpoint]):
+        self.endpoints = endpoints
+        cur_src, cur_dst = self.src_combo.currentData(), self.dst_combo.currentData()
+        for combo, types, cur in ((self.src_combo, ("vmware", "proxmox", "hyperv"), cur_src),
+                                  (self.dst_combo, ("proxmox", "hyperv", "vmware"), cur_dst)):
+            combo.blockSignals(True)
+            combo.clear()
+            for ep in sorted(endpoints.values(), key=lambda e: (types.index(e.type) if e.type in types else 9, e.name)):
+                if ep.type in types:
+                    combo.addItem(f"{ep.name}  ·  {cfg.TYPE_LABELS[ep.type]}", ep.name)
+            i = combo.findData(cur)
+            combo.setCurrentIndex(i if i >= 0 else 0)
+            combo.blockSignals(False)
+        if not endpoints:
+            self.choose_banner.show_msg("info", "Add your hypervisors on the Connections page first.")
+        elif not self.vms:
+            self._load_vms()
+
+    def _load_vms(self):
+        name = self.src_combo.currentData()
+        if not name or self.running:
+            return
+        self.vm_table.setRowCount(0)
+        self.vms = []
+        self.choose_banner.show_msg("info", f"Reading the VM list from {name}…")
+        self.refresh_btn.setEnabled(False)
+        workers.start(job_list_vms, self.endpoints[name], on_done=self._show_vms, on_error=self._vms_error)
+
+    def _vms_error(self, e):
+        self.refresh_btn.setEnabled(True)
+        self.choose_banner.show_msg("fail", f"Could not read VMs. {e}")
+
+    def _show_vms(self, vms):
+        self.refresh_btn.setEnabled(True)
+        self.vms = sorted(vms, key=lambda v: v.name.lower())
+        self.choose_banner.hide()
+        t = self.vm_table
+        t.setRowCount(0)
+        for i, vm in enumerate(self.vms):
+            t.insertRow(i)
+            state_col = GREEN if vm.power_state == "on" else MUTED
+            notes = "; ".join((["has snapshots"] if vm.has_snapshots else []) + vm.warnings)
+            vals = [cell(vm.name, data=i, bold=True), cell(vm.power_state, state_col), cell(vm.cpus),
+                    cell(human(vm.memory_mb * 1024**2)), cell(vm.firmware.value.upper()), cell(len(vm.disks)),
+                    cell(human(vm.total_provisioned)), cell(human(vm.total_used)), cell(notes, RED if notes else None)]
+            for c, it in enumerate(vals):
+                t.setItem(i, c, it)
+        self._filter(self.search.text())
+        if not self.vms:
+            self.choose_banner.show_msg("info", "No VMs found on this host.")
+        self._update_nav()
+
+    def _filter(self, text):
+        text = text.lower().strip()
+        for r in range(self.vm_table.rowCount()):
+            self.vm_table.setRowHidden(r, bool(text) and text not in self.vm_table.item(r, 0).text().lower())
+
+    def _vm_selected(self):
+        rows = self.vm_table.selectionModel().selectedRows()
+        self.spec = self.vms[self.vm_table.item(rows[0].row(), 0).data(Qt.UserRole)] if rows else None
+        self._update_nav()
+
+    # ============================ step 2: destination ============================
+    def _build_dest(self):
+        self.dst_combo = QComboBox()
+        self.dst_combo.currentIndexChanged.connect(self._load_dest)
+        self.storage_combo = QComboBox()
+        self.bridge_combo = QComboBox()
+        self.bridge_combo.setEditable(True)
+        self.new_name = QLineEdit()
+        self.disk_bus = QComboBox()
+        self.disk_bus.addItem("Automatic (SATA for Windows, SCSI for Linux)", None)
+        for b in ("scsi", "sata", "ide"):
+            self.disk_bus.addItem(b.upper(), b)
+        self.nic_model = QComboBox()
+        self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux)", None)
+        for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
+            self.nic_model.addItem(n, n)
+        self.dest_banner = Banner()
+
+        for c in (self.dst_combo, self.storage_combo, self.bridge_combo, self.disk_bus, self.nic_model):
+            c.setMinimumWidth(340)
+            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        f1 = QFormLayout()
+        f1.setVerticalSpacing(10)
+        f1.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        f1.addRow("Destination", self.dst_combo)
+        f1.addRow("Storage", self.storage_combo)
+        f1.addRow("Network bridge", self.bridge_combo)
+        f1.addRow("Name on destination", self.new_name)
+        f1.addRow("Disk bus", self.disk_bus)
+        f1.addRow("Network card", self.nic_model)
+        left = QWidget()
+        left.setLayout(f1)
+
+        self.keep_mac = QCheckBox("Keep the same MAC addresses")
+        self.keep_mac.setChecked(True)
+        self.shutdown = QCheckBox("Shut down the source VM if it is running")
+        self.checksum = QCheckBox("End-to-end checksum (slower, needs SSH to ESXi)")
+        self.boot_test = QCheckBox("Start the new VM afterwards and check it boots")
+        self.boot_test.setChecked(True)
+        self.rollback = QCheckBox("If anything fails, remove the half-built VM")
+        self.rollback.setChecked(True)
+        self.keep_staging = QCheckBox("Keep the temporary disk copies on the Proxmox node")
+        self.used_size = QCheckBox("Check space against real usage instead of full disk size")
+        self.margin = QSpinBox()
+        self.margin.setRange(0, 100)
+        self.margin.setValue(10)
+        self.margin.setSuffix(" %")
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("Free-space safety margin"))
+        mrow.addWidget(self.margin)
+        mrow.addStretch()
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        for cb in (self.keep_mac, self.shutdown, self.checksum, self.boot_test, self.rollback, self.keep_staging, self.used_size):
+            rl.addWidget(cb)
+        rl.addLayout(mrow)
+        rl.addStretch()
+
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(18)
+        g.addWidget(self.dest_banner, 0, 0, 1, 2)
+        g.addWidget(card(left, title="Where to"), 1, 0)
+        g.addWidget(card(right, title="Options"), 1, 1)
+        g.setColumnStretch(0, 3)
+        g.setColumnStretch(1, 2)
+        g.setRowStretch(2, 1)
+        return w
+
+    def _load_dest(self):
+        name = self.dst_combo.currentData()
+        if not name or self.running:
+            return
+        self.storage_combo.clear()
+        self.bridge_combo.clear()
+        ep = self.endpoints[name]
+        if self.spec and ep and (self.endpoints[self.src_combo.currentData()].type, ep.type) not in SUPPORTED_ROUTES:
+            self.dest_banner.show_msg("warn", f"{cfg.TYPE_LABELS[self.endpoints[self.src_combo.currentData()].type]} → "
+                                              f"{cfg.TYPE_LABELS[ep.type]} is coming in the next version. Today Ferry migrates VMware → Proxmox.")
+        else:
+            self.dest_banner.show_msg("info", f"Reading storage and networks from {name}…")
+        workers.start(job_dest_info, ep, on_done=self._show_dest,
+                      on_error=lambda e: self.dest_banner.show_msg("fail", f"Could not read the destination. {e}"))
+
+    def _show_dest(self, res):
+        pools, bridges, node = res
+        if self.dest_banner.objectName() == "banner_info":
+            self.dest_banner.hide()
+        self.storage_combo.clear()
+        for p in sorted(pools, key=lambda p: -p.free_bytes):
+            self.storage_combo.addItem(f"{p.name}  ·  {p.kind}  ·  {human(p.free_bytes)} free of {human(p.total_bytes)}", p.name)
+        self.bridge_combo.clear()
+        self.bridge_combo.addItems(bridges or ["vmbr0"])
+        self._update_nav()
+
+    def _options(self) -> Options:
+        return Options(
+            storage=self.storage_combo.currentData() or "",
+            bridge=self.bridge_combo.currentText().strip() or "vmbr0",
+            new_name=(self.new_name.text().strip() or None) if self.spec and self.new_name.text().strip() != self.spec.name else None,
+            disk_bus=self.disk_bus.currentData(),
+            nic_model=self.nic_model.currentData(),
+            keep_mac=self.keep_mac.isChecked(),
+            shutdown=self.shutdown.isChecked(),
+            keep_staging=self.keep_staging.isChecked(),
+            margin=self.margin.value() / 100,
+            use_used_size=self.used_size.isChecked(),
+            checksum=self.checksum.isChecked(),
+            boot_test=self.boot_test.isChecked(),
+            rollback_on_fail=self.rollback.isChecked(),
+        )
+
+    def _route_ok(self) -> bool:
+        s, d = self.src_combo.currentData(), self.dst_combo.currentData()
+        return bool(s and d) and (self.endpoints[s].type, self.endpoints[d].type) in SUPPORTED_ROUTES
+
+    # ============================ step 3: checks ============================
+    def _build_checks(self):
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.check_banner = Banner()
+        self.check_table = checks_table()
+        self.recheck = QPushButton("Run checks again")
+        self.recheck.clicked.connect(self._run_checks)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.summary)
+        lay.addWidget(self.check_banner)
+        lay.addWidget(self.check_table, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self.recheck)
+        lay.addLayout(row)
+        self.checks_passed = False
+        return card(w, title="Pre-flight checks")
+
+    def _run_checks(self):
+        self.checks_passed = False
+        self.check_table.setRowCount(0)
+        self.recheck.setEnabled(False)
+        self.check_banner.show_msg("info", "Checking the source VM, destination space, staging space and tools…")
+        self._update_nav()
+        workers.start(job_plan, self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()],
+                      self.spec.name, self._options(), on_done=self._checks_done, on_error=self._checks_error)
+
+    def _checks_error(self, e):
+        self.recheck.setEnabled(True)
+        self.check_banner.show_msg("fail", f"Checks could not run. {e}")
+
+    def _checks_done(self, res):
+        spec, pf = res
+        self.recheck.setEnabled(True)
+        fill_checks(self.check_table, pf.checks)
+        self.checks_passed = pf.passed
+        if pf.passed:
+            self.check_banner.show_msg("ok", "All checks passed. Ready to migrate.")
+        else:
+            n = sum(1 for c in pf.checks if c.status == "fail")
+            self.check_banner.show_msg("fail", f"{n} check(s) failed. Fix the ✘ items, then run the checks again.")
+        self._update_nav()
+
+    # ============================ step 4: run ============================
+    def _build_run(self):
+        self.stage_lbl = QLabel("Ready")
+        self.stage_lbl.setObjectName("sectiontitle")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar_lbl = QLabel("")
+        self.bar_lbl.setObjectName("muted")
+        self.run_banner = Banner()
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(5000)
+        self.result_table = table(["Disk", "Size", "Volume", "Size match", "Checksum", "Block compare", "Time"], stretch_col=2)
+        self.result_table.hide()
+        self.cancel_btn = QPushButton("Cancel migration")
+        self.cancel_btn.setObjectName("danger")
+        self.cancel_btn.clicked.connect(self._cancel)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self.cancel_btn)
+
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stage_lbl)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.bar_lbl)
+        lay.addWidget(self.run_banner)
+        lay.addWidget(self.result_table)
+        lbl = QLabel("Activity")
+        lbl.setObjectName("muted")
+        lay.addWidget(lbl)
+        lay.addWidget(self.log, 1)
+        lay.addLayout(row)
+        return card(w)
+
+    def _start(self):
+        vm = self.spec.name
+        dst = self.dst_combo.currentData()
+        msg = (f"Migrate '{vm}' to {dst} ({self.storage_combo.currentData()})?\n\n"
+               "The source VM must stay powered off during the copy. The source itself is not changed.")
+        if QMessageBox.question(self, "Start migration", msg) != QMessageBox.Yes:
+            return False
+        self.running = True
+        self.log.clear()
+        self.result_table.hide()
+        self.run_banner.hide()
+        self.bar.setValue(0)
+        self.bar_lbl.setText("")
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.show()
+        self._speed = None
+        self._log(f"Starting migration of {vm} → {dst}", "info")
+        self.task = workers.start(job_migrate, self.endpoints[self.src_combo.currentData()], self.endpoints[dst], vm,
+                                  self._options(), on_done=self._migrate_done, on_error=self._migrate_error, with_events=True)
+        s = self.task.signals
+        s.log.connect(self._log)
+        s.stage.connect(self._stage)
+        s.progress.connect(self._progress)
+        return True
+
+    def _log(self, msg, level="info"):
+        prefix = {"ok": "✔ ", "error": "✘ ", "warn": "! "}.get(level, "• ")
+        self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {prefix}{msg}")
+
+    def _stage(self, text):
+        self.stage_lbl.setText(text)
+        self._log(text)
+        if not text.startswith("Copying"):
+            self.bar.setRange(0, 0)  # busy indicator for steps without byte progress
+            self.bar_lbl.setText("")
+
+    def _progress(self, label, done, total):
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(int(1000 * done / total) if total else 0)
+        now = time.time()
+        if self._speed is None or done < self._speed[1]:
+            self._speed = (now, done, 0.0)
+        t0, d0, rate = self._speed
+        if now - t0 >= 4:
+            rate = (done - d0) / (now - t0)
+            self._speed = (now, done, rate)
+        eta = f" · about {int((total - done) / rate / 60) + 1} min left" if rate > 0 and done < total else ""
+        spd = f" · {human(rate)}/s" if rate > 0 else ""
+        self.bar_lbl.setText(f"{label}: {human(done)} of {human(total)}{spd}{eta}")
+
+    def _cancel(self):
+        if self.task and QMessageBox.question(self, "Cancel", "Stop the migration? The half-built VM will be removed.") == QMessageBox.Yes:
+            self.task.cancel()
+            self.cancel_btn.setEnabled(False)
+            self._log("Cancelling…", "warn")
+
+    def _migrate_error(self, e):
+        self.running = False
+        self.bar.setRange(0, 1000)
+        self.cancel_btn.hide()
+        self.run_banner.show_msg("fail", f"Migration stopped: {e}")
+        self._update_nav()
+
+    def _migrate_done(self, rep):
+        self.running = False
+        self.bar.setRange(0, 1000)
+        self.cancel_btn.hide()
+        if rep.result == "success":
+            self.bar.setValue(1000)
+            self.stage_lbl.setText("Done")
+            self.run_banner.show_msg("ok", f"{rep.vm} migrated as VM {rep.vmid} and verified. Boot test: {rep.boot}")
+        elif rep.result == "cancelled":
+            self.stage_lbl.setText("Cancelled")
+            self.run_banner.show_msg("warn", "Migration cancelled. " + ("The half-built VM was removed." if self.rollback.isChecked() else ""))
+        else:
+            self.stage_lbl.setText("Failed")
+            self.run_banner.show_msg("fail", f"Migration failed: {rep.error}")
+        yn = lambda v: cell("—", MUTED) if v is None else (cell("✔ yes", GREEN) if v else cell("✘ NO", RED))  # noqa: E731
+        t = self.result_table
+        t.setRowCount(0)
+        for d in rep.disks:
+            r = t.rowCount()
+            t.insertRow(r)
+            for c, it in enumerate([cell(d.label, bold=True), cell(human(d.size)), cell(d.volume or "—"), yn(d.size_match),
+                                    yn(d.checksum_match), yn(d.compare_identical), cell(f"{d.seconds:.0f} s")]):
+                t.setItem(r, c, it)
+        t.setVisible(bool(rep.disks))
+        t.setMaximumHeight(46 + 36 * len(rep.disks))
+        self._log(f"Report saved: {rep.path}")
+        self.finished.emit()
+        self._update_nav()
+
+    # ============================ navigation ============================
+    def _goto(self, idx):
+        self.stack.setCurrentIndex(idx)
+        self.steps.set(idx)
+        if idx == 1 and self.spec:
+            if not self.new_name.text() or getattr(self, "_name_for", None) != self.spec.name:
+                self.new_name.setText(self.spec.name)
+                self._name_for = self.spec.name
+            if self.storage_combo.count() == 0:
+                self._load_dest()
+            elif not self._route_ok():
+                s_t = self.endpoints[self.src_combo.currentData()].type
+                d_t = self.endpoints[self.dst_combo.currentData()].type
+                self.dest_banner.show_msg("warn", f"{cfg.TYPE_LABELS[s_t]} → {cfg.TYPE_LABELS[d_t]} is coming in the next "
+                                                  "version. Today Ferry migrates VMware → Proxmox.")
+            else:
+                self.dest_banner.hide()
+        if idx == 2:
+            vm = self.spec
+            self.summary.setText(
+                f"<b>{vm.name}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
+                f"{human(vm.total_provisioned)} · {vm.firmware.value.upper()}<br>"
+                f"<span style='color:{MUTED}'>{self.src_combo.currentData()} → {self.dst_combo.currentData()} · "
+                f"{self.storage_combo.currentData()} · {self.bridge_combo.currentText()}</span>")
+            self._run_checks()
+        self._update_nav()
+
+    def _update_nav(self):
+        i = self.stack.currentIndex()
+        self.back.setVisible(i > 0)
+        self.back.setEnabled(not self.running)
+        self.next.setVisible(True)
+        if i == 0:
+            self.next.setText("Next")
+            self.next.setEnabled(self.spec is not None)
+        elif i == 1:
+            self.next.setText("Run checks")
+            self.next.setEnabled(self.storage_combo.count() > 0 and self._route_ok())
+        elif i == 2:
+            self.next.setText("Start migration")
+            self.next.setEnabled(self.checks_passed)
+        else:
+            self.next.setText("New migration")
+            self.next.setVisible(not self.running)
+            self.back.setVisible(not self.running)
+
+    def _back(self):
+        if self.stack.currentIndex() > 0 and not self.running:
+            self._goto(self.stack.currentIndex() - 1 if self.stack.currentIndex() < 3 else 2)
+
+    def _next(self):
+        i = self.stack.currentIndex()
+        if i == 0 and self.spec:
+            self._goto(1)
+        elif i == 1:
+            self._goto(2)
+        elif i == 2 and self.checks_passed:
+            self.stack.setCurrentIndex(3)
+            self.steps.set(3)
+            if not self._start():
+                self.stack.setCurrentIndex(2)
+                self.steps.set(2)
+            self._update_nav()
+        elif i == 3 and not self.running:
+            self.spec = None
+            self.vm_table.clearSelection()
+            self._load_vms()
+            self._goto(0)

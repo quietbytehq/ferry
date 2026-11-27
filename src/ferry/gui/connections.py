@@ -1,0 +1,376 @@
+"""Connections page: add, edit, test and remove hypervisor connections."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from .. import config as cfg
+from ..connectors import connect
+from . import workers
+from .style import GREEN, MUTED, RED
+from .widgets import Banner, card, cell, page_header, table
+
+
+def test_endpoint(ep: cfg.Endpoint) -> str:
+    with connect(ep) as c:
+        return getattr(c, "version", "connected")
+
+
+class ConnectionDialog(QDialog):
+    def __init__(self, parent, existing: dict[str, cfg.Endpoint], ep: cfg.Endpoint | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit connection" if ep else "Add connection")
+        self.setMinimumWidth(520)
+        self.existing, self.original = existing, ep
+        self._tested_ok = False
+
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("e.g. esxi-old, pve-lab")
+        self.type = QComboBox()
+        for k, label in cfg.TYPE_LABELS.items():
+            self.type.addItem(label, k)
+        self.host = QLineEdit()
+        self.host.setPlaceholderText("IP address or hostname")
+        self.port = QSpinBox()
+        self.port.setRange(0, 65535)
+        self.port.setSpecialValueText("default")
+        self.user = QLineEdit()
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        if ep:
+            self.password.setPlaceholderText("leave empty to keep the saved password")
+        self.verify_ssl = QCheckBox("Verify the server's SSL certificate")
+        # vmware
+        self.legacy_tls = QCheckBox("Old ESXi (5.x / 6.0): allow old TLS versions")
+        # proxmox
+        self.node = QLineEdit()
+        self.node.setPlaceholderText("leave empty to use the first node")
+        self.staging = QLineEdit()
+        self.staging.setPlaceholderText("/var/lib/vz/ferry-staging")
+        # ssh (proxmox required, vmware optional for checksums)
+        self.ssh_user = QLineEdit()
+        self.ssh_user.setPlaceholderText("root")
+        self.ssh_key = QLineEdit()
+        self.ssh_key.setPlaceholderText("~/.ssh/id_ed25519 (empty = use your SSH agent / default keys)")
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._pick_key)
+        keyrow = QWidget()
+        kl = QHBoxLayout(keyrow)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.addWidget(self.ssh_key, 1)
+        kl.addWidget(browse)
+        # hyperv
+        self.transport = QComboBox()
+        self.transport.addItems(["ntlm", "kerberos", "credssp"])
+
+        self.form = QFormLayout()
+        self.form.setLabelAlignment(Qt.AlignRight)
+        self.form.setVerticalSpacing(10)
+        self.rows = {}
+        for key, label, w in [
+            ("name", "Name", self.name), ("type", "Platform", self.type), ("host", "Host", self.host),
+            ("port", "Port", self.port), ("user", "Username", self.user), ("password", "Password", self.password),
+            ("verify_ssl", "", self.verify_ssl), ("legacy_tls", "", self.legacy_tls), ("node", "Proxmox node", self.node),
+            ("staging", "Staging folder", self.staging), ("ssh_user", "SSH user", self.ssh_user),
+            ("ssh_key", "SSH key", keyrow), ("transport", "Authentication", self.transport),
+        ]:
+            self.form.addRow(label, w)
+            self.rows[key] = w
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        self.hint.setWordWrap(True)
+        self.banner = Banner()
+
+        test_btn = QPushButton("Test connection")
+        test_btn.clicked.connect(self._test)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setObjectName("primary")
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        bottom = QHBoxLayout()
+        bottom.addWidget(test_btn)
+        bottom.addStretch()
+        bottom.addWidget(buttons)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.addLayout(self.form)
+        lay.addWidget(self.hint)
+        lay.addWidget(self.banner)
+        lay.addLayout(bottom)
+
+        self.type.currentIndexChanged.connect(self._type_changed)
+        if ep:
+            self._load(ep)
+        self._type_changed()
+
+    def _pick_key(self):
+        from pathlib import Path
+
+        path, _ = QFileDialog.getOpenFileName(self, "Choose SSH private key", str(Path.home() / ".ssh"))
+        if path:
+            self.ssh_key.setText(path)
+
+    def _show(self, key, visible):
+        w = self.rows[key]
+        w.setVisible(visible)
+        lbl = self.form.labelForField(w)
+        if lbl:
+            lbl.setVisible(visible)
+
+    def _type_changed(self):
+        t = self.type.currentData()
+        self._show("legacy_tls", t == "vmware")
+        self._show("node", t == "proxmox")
+        self._show("staging", t == "proxmox")
+        self._show("ssh_user", t in ("proxmox", "vmware"))
+        self._show("ssh_key", t in ("proxmox", "vmware"))
+        self._show("transport", t == "hyperv")
+        if not self.original:
+            self.user.setPlaceholderText({"vmware": "root or administrator@vsphere.local", "proxmox": "root@pam",
+                                          "hyperv": "DOMAIN\\administrator"}[t])
+        self.hint.setText({
+            "vmware": "SSH is optional for VMware: fill it in only if you want end-to-end checksums (SSH must be enabled on the ESXi host).",
+            "proxmox": "Ferry uses the Proxmox API plus SSH as root on the node to copy, import and verify disks. "
+                       "Set up key-based SSH first (ssh-copy-id root@node).",
+            "hyperv": "The Hyper-V host needs PowerShell remoting enabled (Enable-PSRemoting). Migration to/from Hyper-V arrives in the next version.",
+        }[t])
+        self.adjustSize()
+
+    def _load(self, ep: cfg.Endpoint):
+        self.name.setText(ep.name)
+        self.type.setCurrentIndex(self.type.findData(ep.type))
+        self.host.setText(ep.host)
+        self.port.setValue(ep.port or 0)
+        self.user.setText(ep.user)
+        self.verify_ssl.setChecked(ep.verify_ssl)
+        self.legacy_tls.setChecked(ep.legacy_tls)
+        self.node.setText(ep.node or "")
+        self.staging.setText(ep.staging_dir or "")
+        self.ssh_user.setText(ep.ssh_user or "")
+        self.ssh_key.setText(ep.ssh_key or "")
+        self.transport.setCurrentText(ep.transport)
+
+    def _build(self) -> cfg.Endpoint:
+        t = self.type.currentData()
+        base = self.original
+        return cfg.Endpoint(
+            name=self.name.text().strip(),
+            type=t,
+            host=self.host.text().strip(),
+            user=self.user.text().strip(),
+            password_env=base.password_env if base else None,
+            password_cmd=base.password_cmd if base else None,
+            port=self.port.value() or None,
+            verify_ssl=self.verify_ssl.isChecked(),
+            legacy_tls=self.legacy_tls.isChecked() if t == "vmware" else False,
+            node=(self.node.text().strip() or None) if t == "proxmox" else None,
+            ssh_user=(self.ssh_user.text().strip() or ("root" if t == "proxmox" else None)) if t != "hyperv" else None,
+            ssh_key=(self.ssh_key.text().strip() or None) if t != "hyperv" else None,
+            staging_dir=(self.staging.text().strip() or None) if t == "proxmox" else None,
+            transport=self.transport.currentText(),
+        )
+
+    def _validate(self) -> str | None:
+        ep = self._build()
+        if not ep.name:
+            return "Give the connection a name."
+        if ep.name in self.existing and (not self.original or self.original.name != ep.name):
+            return f"A connection named '{ep.name}' already exists."
+        if not ep.host:
+            return "Enter the host."
+        if not ep.user:
+            return "Enter the username."
+        if not self.original and not self.password.text():
+            return "Enter the password."
+        return None
+
+    class _TempEndpoint(cfg.Endpoint):
+        _pw: str = ""
+
+        def password(self) -> str:  # type: ignore[override]
+            return self._pw
+
+    def _test(self):
+        err = self._validate()
+        if err:
+            self.banner.show_msg("fail", err)
+            return
+        ep = self._build()
+        if self.password.text():
+            tmp = self._TempEndpoint(**{k: getattr(ep, k) for k in ep.__dataclass_fields__})
+            tmp._pw = self.password.text()
+            ep = tmp
+        elif self.original:
+            ep.name = self.original.name  # keyring lookup by the saved name
+        self.banner.show_msg("info", f"Connecting to {ep.host}…")
+        workers.start(test_endpoint, ep,
+                      on_done=lambda v: self.banner.show_msg("ok", f"Connected: {v}"),
+                      on_error=lambda e: self.banner.show_msg("fail", f"Could not connect. {e}"))
+
+    def _save(self):
+        err = self._validate()
+        if err:
+            self.banner.show_msg("fail", err)
+            return
+        self.result_endpoint = self._build()
+        self.result_password = self.password.text() or None
+        self.accept()
+
+
+class ConnectionsPage(QWidget):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.endpoints: dict[str, cfg.Endpoint] = {}
+        add = QPushButton("+  Add connection")
+        add.setObjectName("primary")
+        add.clicked.connect(self.add)
+
+        self.table = table(["Name", "Platform", "Host", "User", "Status"], stretch_col=4)
+        self.table.doubleClicked.connect(lambda *_: self.edit())
+        self.table.itemSelectionChanged.connect(self._sel)
+
+        self.btn_test = QPushButton("Test")
+        self.btn_edit = QPushButton("Edit")
+        self.btn_del = QPushButton("Remove")
+        self.btn_del.setObjectName("danger")
+        self.btn_test_all = QPushButton("Test all")
+        self.btn_test.clicked.connect(self.test_selected)
+        self.btn_edit.clicked.connect(self.edit)
+        self.btn_del.clicked.connect(self.remove)
+        self.btn_test_all.clicked.connect(self.test_all)
+        row = QHBoxLayout()
+        for b in (self.btn_test, self.btn_edit, self.btn_del):
+            row.addWidget(b)
+        row.addStretch()
+        row.addWidget(self.btn_test_all)
+
+        self.empty = QLabel("No connections yet. Add your VMware host and your Proxmox node to get started.")
+        self.empty.setObjectName("muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.banner = Banner()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 28, 32, 28)
+        lay.setSpacing(16)
+        lay.addWidget(page_header("Connections", "The hypervisors Ferry can move VMs between. Passwords are kept in your system keyring.", add))
+        lay.addWidget(self.banner)
+        holder = QWidget()
+        hl = QVBoxLayout(holder)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(self.table)
+        hl.addWidget(self.empty)
+        hl.addLayout(row)
+        lay.addWidget(card(holder), 1)
+        self.reload()
+
+    # ---- data ------------------------------------------------------------------
+    def reload(self):
+        try:
+            self.endpoints = cfg.load()
+        except cfg.ConfigError as e:
+            self.banner.show_msg("fail", str(e))
+            self.endpoints = {}
+        self.table.setRowCount(0)
+        for ep in self.endpoints.values():
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            self.table.setItem(r, 0, cell(ep.name, data=ep.name, bold=True))
+            self.table.setItem(r, 1, cell(cfg.TYPE_LABELS[ep.type] + (" (legacy TLS)" if ep.legacy_tls else "")))
+            self.table.setItem(r, 2, cell(ep.host))
+            self.table.setItem(r, 3, cell(ep.user))
+            self.table.setItem(r, 4, cell("not tested", MUTED))
+        has = bool(self.endpoints)
+        self.table.setVisible(has)
+        self.empty.setVisible(not has)
+        self._sel()
+        self.changed.emit()
+
+    def _selected(self) -> cfg.Endpoint | None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        return self.endpoints.get(self.table.item(rows[0].row(), 0).data(Qt.UserRole))
+
+    def _sel(self):
+        on = self._selected() is not None
+        for b in (self.btn_test, self.btn_edit, self.btn_del):
+            b.setEnabled(on)
+        self.btn_test_all.setEnabled(bool(self.endpoints))
+
+    def _row_of(self, name):
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).data(Qt.UserRole) == name:
+                return r
+        return -1
+
+    def _set_status(self, name, text, color):
+        r = self._row_of(name)
+        if r >= 0:
+            self.table.setItem(r, 4, cell(text, color))
+
+    # ---- actions -----------------------------------------------------------------
+    def add(self):
+        self._open_dialog(None)
+
+    def edit(self):
+        ep = self._selected()
+        if ep:
+            self._open_dialog(ep)
+
+    def _open_dialog(self, ep):
+        dlg = ConnectionDialog(self, self.endpoints, ep)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new = dlg.result_endpoint
+        try:
+            if ep and ep.name != new.name:
+                old_pw = None
+                try:
+                    old_pw = cfg.get_secret(ep.name)
+                except cfg.ConfigError:
+                    pass
+                self.endpoints.pop(ep.name, None)
+                cfg.delete_secret(ep.name)
+                if old_pw and not dlg.result_password:
+                    cfg.set_secret(new.name, old_pw)
+            if dlg.result_password:
+                cfg.set_secret(new.name, dlg.result_password)
+            self.endpoints[new.name] = new
+            cfg.save(self.endpoints)
+            self.banner.hide()
+        except cfg.ConfigError as e:
+            self.banner.show_msg("fail", str(e))
+        self.reload()
+
+    def remove(self):
+        ep = self._selected()
+        if not ep:
+            return
+        if QMessageBox.question(self, "Remove connection", f"Remove '{ep.name}' and its saved password?") != QMessageBox.Yes:
+            return
+        self.endpoints.pop(ep.name, None)
+        cfg.delete_secret(ep.name)
+        cfg.save(self.endpoints)
+        self.reload()
+
+    def test_selected(self):
+        ep = self._selected()
+        if ep:
+            self._test(ep)
+
+    def test_all(self):
+        for ep in self.endpoints.values():
+            self._test(ep)
+
+    def _test(self, ep):
+        self._set_status(ep.name, "connecting…", MUTED)
+        workers.start(test_endpoint, ep,
+                      on_done=lambda v, n=ep.name: self._set_status(n, f"✔  {v}", GREEN),
+                      on_error=lambda e, n=ep.name: self._set_status(n, f"✘  {e}", RED))

@@ -1,0 +1,13 @@
+Ferry
+Copyright 2026 Quiet Byte
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The Ferry icon (assets/ferry-icon.svg and PNG renders) is original artwork
+created for this project and is covered by the same license.
+
+Ferry drives these external tools on the hypervisor hosts at run time; they
+are not bundled with Ferry and keep their own licenses:
+  - QEMU (qemu-img)  - GPL-2.0
+  - curl             - curl license
+  - GNU coreutils dd - GPL-3.0

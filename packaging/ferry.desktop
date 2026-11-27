@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ferry
+GenericName=VM Migration
+Comment=Migrate virtual machines between VMware, Proxmox VE and Hyper-V
+Exec=ferry
+Icon=ferry
+Terminal=false
+Categories=System;Utility;
+Keywords=vmware;esxi;proxmox;hyper-v;migration;v2v;virtual machine;
+StartupWMClass=ferry

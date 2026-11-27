@@ -1,0 +1,85 @@
+<p align="center"><img src="assets/ferry-256.png" width="128" alt="Ferry icon"></p>
+
+# Ferry
+
+**Carry virtual machines between VMware ESXi, Proxmox VE and Hyper-V. Ferry checks space before it starts and verifies the copy after it finishes.**
+
+Ferry runs on any Linux machine and only orchestrates. The disk data flows directly from the source hypervisor to the destination host, so the machine running Ferry needs almost no free space of its own.
+
+| Route | Status |
+|---|---|
+| VMware ESXi / vCenter → Proxmox VE | ✅ v0.2 (old ESXi 5.x/6.0: tick "Old ESXi" on the connection) |
+| Proxmox VE ↔ Hyper-V | 🛠 next (Hyper-V inventory and space checks already work) |
+| VMware → Hyper-V, Hyper-V → VMware | 🗺 planned |
+| Proxmox → VMware | 🗺 planned |
+
+Migrations are **cold**: the source VM is powered off while its disks are copied.
+
+## The app
+
+Ferry is a desktop app for Linux (Windows later). It has three pages:
+
+- **Connections:** add your ESXi/vCenter hosts, Proxmox nodes and Hyper-V hosts, then test them. Passwords are stored in your system keyring (GNOME Keyring or KWallet), never in a file.
+- **Migrate:** a four-step flow.
+  1. **Choose VM:** pick the source and see every VM with its size, real usage, firmware and any problems.
+  2. **Destination:** pick the Proxmox node, storage (with live free space), network bridge, name and options.
+  3. **Checks:** Ferry runs every pre-flight check without changing anything. You can't start until they all pass.
+  4. **Migrate:** a live progress bar with speed and time left, an activity log, and a Cancel button that cleans up after itself.
+- **History:** every migration with its checks and per-disk verification results.
+
+## What a migration does
+
+1. **Pre-flight checks**, with no changes made:
+   - The source VM is off (or "shut down the source" is ticked) and has no snapshots, no encrypted disks and no unsupported disk types.
+   - Destination storage has room for the full disk size plus a safety margin (10% by default).
+   - Staging space on the Proxmox node fits the largest disk. Disks are processed one at a time, and if staging and storage share a filesystem, the two needs are added together.
+   - The node has enough free RAM, the VM name is free, and `curl`, `qemu-img` and `dd` are present.
+   - Hardware mapping: BIOS/UEFI, disk bus and network card, with a warning if a Windows guest would need VirtIO drivers.
+2. **Transfer:** the Proxmox node pulls each flat VMDK directly from ESXi over HTTPS into a sparse raw file. The machine running Ferry needs no space for disk data.
+3. **Import:** `qm disk import` into the storage you chose, then the disk is attached and the boot order set.
+4. **Verify each disk:**
+   - byte size equals the source disk size
+   - `qemu-img compare` runs block by block between the staged copy and the imported volume
+   - optional end-to-end checksum: sha256/md5 of the flat file on the ESXi host compared with the copy on Proxmox
+   - optional boot test: starts the VM and waits for the QEMU guest agent
+5. **Report:** saved to `~/.local/share/ferry/reports/` and shown on the History page. If anything fails or you cancel, the half-built VM is removed automatically.
+
+The source VM is never modified, apart from an optional guest shutdown.
+
+## Install (from source, for now)
+
+```bash
+cd ~/projects/ferry
+python3 -m venv .venv && .venv/bin/pip install -e .
+./scripts/install-launcher.sh      # adds Ferry to your applications menu
+```
+
+Then open **Ferry** from your app menu. AppImage, .deb and snap packages (snap name `ferry-v2v`) will follow.
+
+### What each host needs
+
+- **ESXi/vCenter:** an account that can read the inventory and download datastore files. For end-to-end checksums, SSH enabled on ESXi.
+- **Proxmox:** API access (`root@pam`) plus SSH as root with a key (`ssh-copy-id root@<node>`). This is the account that runs `qm` and `qemu-img`.
+- **Hyper-V** (connection test and inventory now, migration next): WinRM enabled (`Enable-PSRemoting`).
+
+### Windows guests
+
+Windows doesn't include VirtIO drivers, so by default Ferry attaches Windows disks on **SATA** with an **e1000e** NIC, which boot without extra drivers. After the first boot, install the VirtIO drivers and the QEMU guest agent, then switch to VirtIO SCSI and VirtIO net for better speed. Remove VMware Tools once the VM is running on Proxmox.
+
+### Known limits (v0.1)
+
+- RDM, vSAN and SE-sparse disks are not supported yet. Disks must be flat VMDKs, which covers most VMFS and NFS datastores.
+- All NICs go to one bridge (`--bridge`). Per-NIC mapping comes later.
+- Guest network settings may change because the NIC model is different. Keeping the MAC (the default) helps with DHCP reservations and licensing.
+
+## Roadmap
+
+- Proxmox ↔ Hyper-V (`qemu-img` VHDX conversion, Gen1/Gen2 mapping, SMB/SCP transfer)
+- VMware ↔ Hyper-V
+- Optional VirtIO driver injection with `virt-v2v`
+- Batch migrations (queue several VMs)
+- AppImage, .deb, snap and Windows packages
+
+## License
+
+Apache-2.0 © 2026 Quiet Byte. See `LICENSE` and `NOTICE`.
