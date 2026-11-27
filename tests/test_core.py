@@ -86,3 +86,91 @@ def test_config_load(tmp_path):
     f.write_text('[endpoints.a]\ntype="vmware"\nhost="h"\nuser="u"\npassword_env="X"\nlegacy_tls=true\n')
     eps = load(f)
     assert eps["a"].legacy_tls is True
+
+
+def test_relay_hashes_and_copies():
+    import hashlib, io
+    from ferry.events import Events
+    from ferry.transfer import relay
+
+    data = bytes(range(256)) * 50000  # 12.8 MB, crosses chunk boundaries
+    out = bytearray()
+    extra = hashlib.sha256()
+    digest = relay(io.BytesIO(data), out.extend, len(data), "d", Events(), also=(extra,))
+    assert bytes(out) == data
+    assert digest == hashlib.sha256(data).hexdigest() == extra.hexdigest()
+
+
+def test_relay_detects_short_source():
+    import io, pytest
+    from ferry.events import Events
+    from ferry.transfer import relay
+
+    with pytest.raises(RuntimeError):
+        relay(io.BytesIO(b"x" * 100), lambda b: None, 200, "d", Events())
+
+
+def test_vhd_footer_checksum():
+    from ferry.vhd import chs, footer, verify_footer
+
+    f = footer(40 * GiB)
+    assert len(f) == 512 and verify_footer(f)
+    assert chs(40 * GiB) == (20560, 16, 255)
+
+
+def test_hyperv_layout_old_guest():
+    from ferry.migrate import hv_layout
+
+    spec = vm(40, 10, 5, 5)
+    spec.guest_id = "winNetStandard"
+    gen, legacy, slots = hv_layout(spec, Options(storage="D:"))
+    assert gen == 1 and legacy is True
+    assert slots[:3] == [("IDE", 0, 0), ("IDE", 0, 1), ("IDE", 1, 1)] and slots[3] == ("SCSI", 0, 0)
+    spec.firmware = Firmware.UEFI
+    spec.guest_id = "windows9Server64Guest"
+    gen, legacy, slots = hv_layout(spec, Options(storage="D:"))
+    assert gen == 2 and legacy is False and all(s[0] == "SCSI" for s in slots)
+
+
+def test_cpu_mem_checks():
+    from ferry.migrate import cpu_mem_checks
+
+    spec = vm(10)  # 2 vCPU, 2 GiB
+    c = cpu_mem_checks(spec, 1, 8 * GiB, 4 * GiB, "x")
+    assert c[0].status == FAIL and c[1].status == OK
+    c = cpu_mem_checks(spec, 8, 8 * GiB, 1 * GiB, "x")
+    assert c[1].status == WARN
+    c = cpu_mem_checks(spec, 8, 1 * GiB, 1 * GiB, "x")
+    assert c[1].status == FAIL
+
+
+def test_esx3_inventory_parse():
+    from ferry.connectors.esxssh import parse_inventory
+
+    text = """@@VM /vmfs/volumes/storage1/dc01/dc01.vmx
+@@STATE off
+@@VMX
+displayName = "dc01"
+guestOS = "winnetstandard"
+memsize = "2048"
+numvcpus = "2"
+scsi0:0.present = "true"
+scsi0:0.fileName = "dc01.vmdk"
+ide0:0.present = "TRUE"
+ide0:0.deviceType = "atapi-cdrom"
+ethernet0.present = "true"
+ethernet0.networkName = "VM Network"
+ethernet0.generatedAddress = "00:50:56:a1:22:33"
+@@FILES
+502 dc01.vmdk
+42949672960 dc01-flat.vmdk
+@@DESC dc01.vmdk
+createType="vmfs"
+RW 83886080 VMFS "dc01-flat.vmdk"
+@@END
+"""
+    (v,) = parse_inventory(text)
+    assert v.name == "dc01" and v.cpus == 2 and v.memory_mb == 2048 and v.power_state == "off"
+    assert v.disks[0].capacity_bytes == 40 * GiB
+    assert v.disks[0].extra["extents"] == ["/vmfs/volumes/storage1/dc01/dc01-flat.vmdk"]
+    assert v.nics[0].mac == "00:50:56:a1:22:33" and not v.warnings

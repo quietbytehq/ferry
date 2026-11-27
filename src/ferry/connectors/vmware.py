@@ -8,6 +8,7 @@ speak TLS 1.0/1.1 with old ciphers, which modern OpenSSL refuses; set
 from __future__ import annotations
 
 import ssl
+from contextlib import contextmanager
 from urllib.parse import quote
 
 from pyVim.connect import Disconnect, SmartConnect
@@ -189,6 +190,33 @@ class VMwareConnector(Connector):
             f"https://{self.ep.host}:{self.ep.port or 443}/folder/{quote(disk.extra['flat'])}"
             f"?dcPath={quote(dc)}&dsName={quote(ds)}"
         )
+
+    @contextmanager
+    def open_stream(self, disk: Disk):
+        """Stream a disk's flat extent over HTTPS (used when Ferry relays the data itself)."""
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        class _TLS(HTTPAdapter):
+            def __init__(self, ctx):
+                self._ctx = ctx
+                super().__init__()
+
+            def init_poolmanager(self, *a, **kw):
+                kw["ssl_context"] = self._ctx
+                return super().init_poolmanager(*a, **kw)
+
+        s = requests.Session()
+        s.mount("https://", _TLS(ssl_context(self.ep.verify_ssl, self.ep.legacy_tls)))
+        r = s.get(self.disk_url(disk), auth=(self.ep.user, self.ep.password()), stream=True, timeout=(30, 300),
+                  verify=self.ep.verify_ssl and not self.ep.legacy_tls)
+        try:
+            r.raise_for_status()
+            r.raw.decode_content = False
+            yield r.raw
+        finally:
+            r.close()
+            s.close()
 
     def shutdown(self, name: str, timeout: int = 600) -> None:
         """Ask the guest OS to shut down (needs VMware Tools) and wait."""

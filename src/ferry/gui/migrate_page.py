@@ -18,7 +18,7 @@ from . import workers
 from .style import GREEN, MUTED, RED
 from .widgets import Banner, card, cell, checks_table, fill_checks, page_header, table
 
-SUPPORTED_ROUTES = {("vmware", "proxmox")}
+SUPPORTED_ROUTES = {("vmware", "proxmox"), ("esxssh", "proxmox"), ("vmware", "hyperv"), ("esxssh", "hyperv")}
 STEPS = ["Choose VM", "Destination", "Checks", "Migrate"]
 
 
@@ -28,10 +28,23 @@ def job_list_vms(ep):
         return c.list_vms()
 
 
-def job_dest_info(ep):
+def job_dest_info(ep, node=None):
     with connect(ep) as c:
+        nodes = []
+        if ep.type == "proxmox":
+            nodes = c.nodes()
+            if node:
+                c.set_node(node)
+            node = c.node
+            try:
+                ns = c.node_status()
+                for n in nodes:
+                    if n["name"] == node:
+                        n["mem_free"] = ns["mem_free"]
+            except Exception:  # noqa: BLE001
+                pass
         bridges = c.bridges() if hasattr(c, "bridges") else []
-        return c.storage(), bridges, getattr(c, "node", "")
+        return ep.type, c.storage(), bridges, nodes, node
 
 
 def job_plan(src_ep, dst_ep, vm, opt):
@@ -141,8 +154,8 @@ class MigratePage(QWidget):
     def set_endpoints(self, endpoints: dict[str, cfg.Endpoint]):
         self.endpoints = endpoints
         cur_src, cur_dst = self.src_combo.currentData(), self.dst_combo.currentData()
-        for combo, types, cur in ((self.src_combo, ("vmware", "proxmox", "hyperv"), cur_src),
-                                  (self.dst_combo, ("proxmox", "hyperv", "vmware"), cur_dst)):
+        for combo, types, cur in ((self.src_combo, ("esxssh", "vmware", "proxmox", "hyperv"), cur_src),
+                                  (self.dst_combo, cfg.DEST_TYPES, cur_dst)):
             combo.blockSignals(True)
             combo.clear()
             for ep in sorted(endpoints.values(), key=lambda e: (types.index(e.type) if e.type in types else 9, e.name)):
@@ -203,7 +216,9 @@ class MigratePage(QWidget):
     # ============================ step 2: destination ============================
     def _build_dest(self):
         self.dst_combo = QComboBox()
-        self.dst_combo.currentIndexChanged.connect(self._load_dest)
+        self.dst_combo.currentIndexChanged.connect(lambda *_: self._load_dest())
+        self.node_combo = QComboBox()
+        self.node_combo.activated.connect(lambda *_: self._load_dest(self.node_combo.currentData()))
         self.storage_combo = QComboBox()
         self.bridge_combo = QComboBox()
         self.bridge_combo.setEditable(True)
@@ -216,27 +231,35 @@ class MigratePage(QWidget):
         self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux)", None)
         for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
             self.nic_model.addItem(n, n)
+        self.hv_nic = QComboBox()
+        self.hv_nic.addItem("Automatic (legacy adapter for old guests)", None)
+        self.hv_nic.addItem("Synthetic (needs integration services)", False)
+        self.hv_nic.addItem("Legacy (works without drivers, 100 Mbit)", True)
         self.dest_banner = Banner()
-
-        for c in (self.dst_combo, self.storage_combo, self.bridge_combo, self.disk_bus, self.nic_model):
-            c.setMinimumWidth(340)
+        for c in (self.dst_combo, self.node_combo, self.storage_combo, self.bridge_combo, self.disk_bus, self.nic_model, self.hv_nic):
+            c.setMinimumWidth(240)
             c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        f1 = QFormLayout()
+
+        self.dest_form = f1 = QFormLayout()
         f1.setVerticalSpacing(10)
         f1.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         f1.addRow("Destination", self.dst_combo)
+        f1.addRow("Node", self.node_combo)
         f1.addRow("Storage", self.storage_combo)
         f1.addRow("Network bridge", self.bridge_combo)
         f1.addRow("Name on destination", self.new_name)
         f1.addRow("Disk bus", self.disk_bus)
         f1.addRow("Network card", self.nic_model)
+        f1.addRow("Network adapter", self.hv_nic)
         left = QWidget()
         left.setLayout(f1)
 
         self.keep_mac = QCheckBox("Keep the same MAC addresses")
         self.keep_mac.setChecked(True)
         self.shutdown = QCheckBox("Shut down the source VM if it is running")
-        self.checksum = QCheckBox("End-to-end checksum (slower, needs SSH to ESXi)")
+        self.checksum = QCheckBox("Extra checksum on the ESXi host itself (needs SSH to ESXi)")
+        self.verify_conv = QCheckBox("Verify copy and VHDX with SHA-256 (slower)")
+        self.verify_conv.setChecked(True)
         self.boot_test = QCheckBox("Start the new VM afterwards and check it boots")
         self.boot_test.setChecked(True)
         self.rollback = QCheckBox("If anything fails, remove the half-built VM")
@@ -251,12 +274,17 @@ class MigratePage(QWidget):
         mrow.addWidget(QLabel("Free-space safety margin"))
         mrow.addWidget(self.margin)
         mrow.addStretch()
+        self.verify_note = QLabel()
+        self.verify_note.setObjectName("muted")
+        self.verify_note.setWordWrap(True)
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
-        for cb in (self.keep_mac, self.shutdown, self.checksum, self.boot_test, self.rollback, self.keep_staging, self.used_size):
+        for cb in (self.keep_mac, self.shutdown, self.checksum, self.verify_conv, self.boot_test, self.rollback,
+                   self.keep_staging, self.used_size):
             rl.addWidget(cb)
         rl.addLayout(mrow)
+        rl.addWidget(self.verify_note)
         rl.addStretch()
 
         w = QWidget()
@@ -269,54 +297,101 @@ class MigratePage(QWidget):
         g.setColumnStretch(0, 3)
         g.setColumnStretch(1, 2)
         g.setRowStretch(2, 1)
+        self._dest_type = None
         return w
 
-    def _load_dest(self):
+    def _apply_dest_type(self, t):
+        """Show the fields that make sense for this source/destination pair."""
+        self._dest_type = t
+        src_t = self.endpoints[self.src_combo.currentData()].type if self.src_combo.currentData() in self.endpoints else ""
+        f = self.dest_form
+        is_px, is_hv = t == "proxmox", t == "hyperv"
+        f.setRowVisible(self.node_combo, is_px)
+        f.setRowVisible(self.disk_bus, is_px)
+        f.setRowVisible(self.nic_model, is_px)
+        f.setRowVisible(self.hv_nic, is_hv)
+        f.labelForField(self.storage_combo).setText("Volume" if is_hv else "Storage")
+        f.labelForField(self.bridge_combo).setText("Virtual switch" if is_hv else "Network bridge")
+        self.keep_staging.setVisible(is_px)
+        self.checksum.setVisible(is_px and src_t == "vmware")
+        self.verify_conv.setVisible(is_hv)
+        if is_hv:
+            note = ("Every disk is streamed through this computer to the Hyper-V host over SMB, then Windows converts it to VHDX. "
+                    "The SHA-256 of what was read from the source is compared with the file on the host and with the VHDX content.")
+        elif src_t == "esxssh":
+            note = ("Every disk is streamed from the ESX host through this computer to the Proxmox node. Its SHA-256 is "
+                    "compared with the copy on the node, then the imported disk is compared block by block.")
+        else:
+            note = ("The Proxmox node downloads each disk directly from VMware; the size is checked and the imported "
+                    "disk is compared block by block.")
+        self.verify_note.setText(note)
+
+    def _load_dest(self, node=None):
         name = self.dst_combo.currentData()
         if not name or self.running:
             return
-        self.storage_combo.clear()
-        self.bridge_combo.clear()
         ep = self.endpoints[name]
-        if self.spec and ep and (self.endpoints[self.src_combo.currentData()].type, ep.type) not in SUPPORTED_ROUTES:
-            self.dest_banner.show_msg("warn", f"{cfg.TYPE_LABELS[self.endpoints[self.src_combo.currentData()].type]} → "
-                                              f"{cfg.TYPE_LABELS[ep.type]} is coming in the next version. Today Ferry migrates VMware → Proxmox.")
+        self._apply_dest_type(ep.type)
+        self.storage_combo.clear()
+        if node is None:
+            self.node_combo.clear()
+        if not self._route_ok():
+            s_t = self.endpoints[self.src_combo.currentData()].type
+            self.dest_banner.show_msg("warn", f"{cfg.TYPE_LABELS[s_t]} → {cfg.TYPE_LABELS[ep.type]} isn't supported yet.")
         else:
-            self.dest_banner.show_msg("info", f"Reading storage and networks from {name}…")
-        workers.start(job_dest_info, ep, on_done=self._show_dest,
+            self.dest_banner.show_msg("info", f"Reading nodes, storage and networks from {name}…")
+        self._update_nav()
+        workers.start(job_dest_info, ep, node, on_done=self._show_dest,
                       on_error=lambda e: self.dest_banner.show_msg("fail", f"Could not read the destination. {e}"))
 
     def _show_dest(self, res):
-        pools, bridges, node = res
+        t, pools, bridges, nodes, node = res
         if self.dest_banner.objectName() == "banner_info":
             self.dest_banner.hide()
+        if t == "proxmox":
+            self.node_combo.clear()
+            for n in nodes:
+                free = n.get("mem_free", n["mem_total"] - n["mem_used"])
+                self.node_combo.addItem(f"{n['name']}  ·  {n['status']}  ·  {n['cpus']} CPUs  ·  "
+                                        f"{human(free)} RAM free of {human(n['mem_total'])}", n["name"])
+            self.node_combo.setCurrentIndex(max(0, self.node_combo.findData(node)))
         self.storage_combo.clear()
         for p in sorted(pools, key=lambda p: -p.free_bytes):
-            self.storage_combo.addItem(f"{p.name}  ·  {p.kind}  ·  {human(p.free_bytes)} free of {human(p.total_bytes)}", p.name)
+            kind = f"  ·  {p.kind}" if p.kind else ""
+            self.storage_combo.addItem(f"{p.name}{kind}{'  ·  shared' if p.shared else ''}  ·  "
+                                       f"{human(p.free_bytes)} free of {human(p.total_bytes)}", p.name)
+        cur = self.bridge_combo.currentText()
         self.bridge_combo.clear()
-        self.bridge_combo.addItems(bridges or ["vmbr0"])
+        self.bridge_combo.addItems(bridges or (["vmbr0"] if t == "proxmox" else []))
+        if cur and self.bridge_combo.findText(cur) >= 0:
+            self.bridge_combo.setCurrentText(cur)
         self._update_nav()
 
     def _options(self) -> Options:
+        is_hv = self._dest_type == "hyperv"
         return Options(
             storage=self.storage_combo.currentData() or "",
-            bridge=self.bridge_combo.currentText().strip() or "vmbr0",
+            bridge=self.bridge_combo.currentText().strip() or ("" if is_hv else "vmbr0"),
+            node=None if is_hv else self.node_combo.currentData(),
             new_name=(self.new_name.text().strip() or None) if self.spec and self.new_name.text().strip() != self.spec.name else None,
-            disk_bus=self.disk_bus.currentData(),
-            nic_model=self.nic_model.currentData(),
+            disk_bus=None if is_hv else self.disk_bus.currentData(),
+            nic_model=None if is_hv else self.nic_model.currentData(),
+            legacy_nic=self.hv_nic.currentData() if is_hv else None,
             keep_mac=self.keep_mac.isChecked(),
             shutdown=self.shutdown.isChecked(),
-            keep_staging=self.keep_staging.isChecked(),
+            keep_staging=self.keep_staging.isChecked() and not is_hv,
             margin=self.margin.value() / 100,
             use_used_size=self.used_size.isChecked(),
-            checksum=self.checksum.isChecked(),
+            checksum=self.checksum.isChecked() and self.checksum.isVisible(),
+            verify_converted=self.verify_conv.isChecked(),
             boot_test=self.boot_test.isChecked(),
             rollback_on_fail=self.rollback.isChecked(),
         )
 
     def _route_ok(self) -> bool:
         s, d = self.src_combo.currentData(), self.dst_combo.currentData()
-        return bool(s and d) and (self.endpoints[s].type, self.endpoints[d].type) in SUPPORTED_ROUTES
+        return bool(s and d) and s in self.endpoints and d in self.endpoints and \
+            (self.endpoints[s].type, self.endpoints[d].type) in SUPPORTED_ROUTES
 
     # ============================ step 3: checks ============================
     def _build_checks(self):
@@ -376,7 +451,7 @@ class MigratePage(QWidget):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(5000)
-        self.result_table = table(["Disk", "Size", "Volume", "Size match", "Checksum", "Block compare", "Time"], stretch_col=2)
+        self.result_table = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.result_table.hide()
         self.cancel_btn = QPushButton("Cancel migration")
         self.cancel_btn.setObjectName("danger")
@@ -470,7 +545,8 @@ class MigratePage(QWidget):
         if rep.result == "success":
             self.bar.setValue(1000)
             self.stage_lbl.setText("Done")
-            self.run_banner.show_msg("ok", f"{rep.vm} migrated as VM {rep.vmid} and verified. Boot test: {rep.boot}")
+            where = f"VM {rep.vmid}" if isinstance(rep.vmid, int) else f"Hyper-V VM in {rep.vmid}"
+            self.run_banner.show_msg("ok", f"{rep.vm} migrated as {where} and verified. Boot test: {rep.boot}")
         elif rep.result == "cancelled":
             self.stage_lbl.setText("Cancelled")
             self.run_banner.show_msg("warn", "Migration cancelled. " + ("The half-built VM was removed." if self.rollback.isChecked() else ""))
@@ -502,19 +578,15 @@ class MigratePage(QWidget):
                 self._name_for = self.spec.name
             if self.storage_combo.count() == 0:
                 self._load_dest()
-            elif not self._route_ok():
-                s_t = self.endpoints[self.src_combo.currentData()].type
-                d_t = self.endpoints[self.dst_combo.currentData()].type
-                self.dest_banner.show_msg("warn", f"{cfg.TYPE_LABELS[s_t]} → {cfg.TYPE_LABELS[d_t]} is coming in the next "
-                                                  "version. Today Ferry migrates VMware → Proxmox.")
             else:
-                self.dest_banner.hide()
+                self._apply_dest_type(self._dest_type)
         if idx == 2:
             vm = self.spec
             self.summary.setText(
                 f"<b>{vm.name}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
                 f"{human(vm.total_provisioned)} · {vm.firmware.value.upper()}<br>"
-                f"<span style='color:{MUTED}'>{self.src_combo.currentData()} → {self.dst_combo.currentData()} · "
+                f"<span style='color:{MUTED}'>{self.src_combo.currentData()} → {self.dst_combo.currentData()}"
+                f"{(' · ' + str(self.node_combo.currentData())) if self._dest_type == 'proxmox' else ''} · "
                 f"{self.storage_combo.currentData()} · {self.bridge_combo.currentText()}</span>")
             self._run_checks()
         self._update_nav()
@@ -529,7 +601,7 @@ class MigratePage(QWidget):
             self.next.setEnabled(self.spec is not None)
         elif i == 1:
             self.next.setText("Run checks")
-            self.next.setEnabled(self.storage_combo.count() > 0 and self._route_ok())
+            self.next.setEnabled(self.storage_combo.count() > 0 and self._route_ok() and bool(self.bridge_combo.currentText().strip()))
         elif i == 2:
             self.next.setText("Start migration")
             self.next.setEnabled(self.checks_passed)

@@ -21,8 +21,15 @@ except ModuleNotFoundError:  # pragma: no cover
 
 DEFAULT_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ferry" / "endpoints.toml"
 KEYRING_SERVICE = "ferry"
-VALID_TYPES = {"vmware", "proxmox", "hyperv"}
-TYPE_LABELS = {"vmware": "VMware ESXi / vCenter", "proxmox": "Proxmox VE", "hyperv": "Microsoft Hyper-V"}
+VALID_TYPES = {"vmware", "esxssh", "proxmox", "hyperv"}
+TYPE_LABELS = {
+    "vmware": "VMware ESXi / vCenter (API)",
+    "esxssh": "VMware ESX 3.x / 4.x (SSH)",
+    "proxmox": "Proxmox VE",
+    "hyperv": "Microsoft Hyper-V",
+}
+SOURCE_TYPES = ("vmware", "esxssh", "proxmox", "hyperv")
+DEST_TYPES = ("proxmox", "hyperv")
 
 
 class ConfigError(Exception):

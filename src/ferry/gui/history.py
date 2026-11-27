@@ -40,7 +40,7 @@ class HistoryPage(QWidget):
         self.detail_sub = QLabel("")
         self.detail_sub.setObjectName("muted")
         self.detail_sub.setWordWrap(True)
-        self.disks = table(["Disk", "Size", "Volume", "Size match", "Checksum", "Block compare", "Time"], stretch_col=2)
+        self.disks = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.checks = checks_table()
         d = QWidget()
         dl = QVBoxLayout(d)

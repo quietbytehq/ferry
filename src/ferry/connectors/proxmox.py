@@ -26,15 +26,70 @@ class ProxmoxConnector(Connector):
         self.api = ProxmoxAPI(
             ep.host, user=ep.user, password=ep.password(), port=ep.port or 8006, verify_ssl=ep.verify_ssl
         )
-        self.node = ep.node or self.api.nodes.get()[0]["node"]
         self.version = self.api.version.get().get("version", "?")
         self._ssh: SSH | None = None
+        self._ssh_host = ep.host
+        self.node = ep.node or self._default_node()
+        if ep.node:
+            self.set_node(ep.node)
+
+    # ---- cluster ---------------------------------------------------------------
+    def _default_node(self) -> str:
+        nodes = self.nodes()
+        local = [n for n in nodes if n.get("local")]
+        online = [n for n in nodes if n["status"] == "online"]
+        return (local or online or nodes)[0]["name"]
+
+    def nodes(self) -> list[dict]:
+        """Cluster nodes with status, cores, memory and IP."""
+        status = self.api.cluster.status.get()
+        ips = {e["name"]: e.get("ip") for e in status if e.get("type") == "node"}
+        local = {e["name"] for e in status if e.get("type") == "node" and e.get("local")}
+        out = []
+        for r in self.api.cluster.resources.get(type="node"):
+            out.append({
+                "name": r["node"], "status": r.get("status", "unknown"), "cpus": int(r.get("maxcpu", 0)),
+                "mem_total": int(r.get("maxmem", 0)), "mem_used": int(r.get("mem", 0)),
+                "ip": ips.get(r["node"]), "local": r["node"] in local,
+            })
+        return sorted(out, key=lambda n: n["name"])
+
+    def cluster_quorate(self) -> tuple[bool, str]:
+        status = self.api.cluster.status.get()
+        cl = [e for e in status if e.get("type") == "cluster"]
+        if not cl:
+            return True, "single node (no cluster)"
+        c = cl[0]
+        return bool(c.get("quorate")), f"cluster '{c.get('name')}', {c.get('nodes')} nodes"
+
+    def set_node(self, name: str) -> None:
+        if name == getattr(self, "node", None) and self._ssh is not None:
+            return
+        self.node = name
+        ip = next((n["ip"] for n in self.nodes() if n["name"] == name), None)
+        new_host = ip or self.ep.host
+        if new_host != self._ssh_host and self._ssh:
+            self._ssh.close()
+            self._ssh = None
+        self._ssh_host = new_host
+
+    @property
+    def ssh_host(self) -> str:
+        return self._ssh_host
+
+    def node_status(self) -> dict:
+        st = self.api.nodes(self.node).status.get()
+        return {"cpus": int(st.get("cpuinfo", {}).get("cpus", 0)), "mem_total": int(st["memory"]["total"]),
+                "mem_free": int(st["memory"].get("available", st["memory"]["free"]))}
+
+    def storage_status(self, storage: str) -> dict:
+        return self.api.nodes(self.node).storage(storage).status.get()
 
     # ---- ssh -------------------------------------------------------------
     @property
     def ssh(self) -> SSH:
         if self._ssh is None:
-            self._ssh = SSH(self.ep.host, self.ep.ssh_user or "root", self.ep.ssh_port, self.ep.ssh_key)
+            self._ssh = SSH(self._ssh_host, self.ep.ssh_user or "root", self.ep.ssh_port, self.ep.ssh_key)
         return self._ssh
 
     @property
@@ -137,10 +192,14 @@ class ProxmoxConnector(Connector):
                 return
             time.sleep(2)
 
-    def import_disk(self, vmid: int, src_file: str, storage: str) -> str:
+    def disk_format(self, storage: str) -> str:
+        """qcow2 on file storages (NFS, dir, CIFS) so snapshots work; raw on block storages."""
+        return "qcow2" if self.storage_type(storage) in ("dir", "nfs", "cifs", "glusterfs", "cephfs") else "raw"
+
+    def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw") -> str:
         """Import a raw file into storage; returns the new volume id."""
-        q = shlex.quote(src_file)
-        res = self.ssh.run(f"qm disk import {vmid} {q} {shlex.quote(storage)} --format raw 2>&1 || qm importdisk {vmid} {q} {shlex.quote(storage)} --format raw", timeout=None)
+        q, st = shlex.quote(src_file), shlex.quote(storage)
+        res = self.ssh.run(f"qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || qm importdisk {vmid} {q} {st} --format {fmt}", timeout=None)
         m = re.search(r"'unused\d+:([^']+)'", res.stdout) or re.search(r"as '([^']+)'", res.stdout)
         if not m:
             raise RuntimeError(f"Could not find imported volume in output:\n{res.stdout[-800:]}")

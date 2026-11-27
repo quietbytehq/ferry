@@ -8,10 +8,10 @@ Ferry runs on any Linux machine and only orchestrates. The disk data flows direc
 
 | Route | Status |
 |---|---|
-| VMware ESXi / vCenter → Proxmox VE | ✅ v0.2 (old ESXi 5.x/6.0: tick "Old ESXi" on the connection) |
-| Proxmox VE ↔ Hyper-V | 🛠 next (Hyper-V inventory and space checks already work) |
-| VMware → Hyper-V, Hyper-V → VMware | 🗺 planned |
-| Proxmox → VMware | 🗺 planned |
+| VMware ESXi / vCenter 5.x+ (API) → Proxmox VE | ✅ the Proxmox node pulls disks directly |
+| VMware ESX 3.x / 4.x over SSH (VirtualCenter 2.x era) → Proxmox VE | ✅ v0.3 |
+| VMware (either kind) → Hyper-V | ✅ v0.3: streamed over SMB, converted to VHDX by Windows |
+| Proxmox ↔ Hyper-V, Hyper-V → VMware | 🗺 planned |
 
 Migrations are **cold**: the source VM is powered off while its disks are copied.
 
@@ -58,9 +58,18 @@ Then open **Ferry** from your app menu. AppImage, .deb and snap packages (snap n
 
 ### What each host needs
 
-- **ESXi/vCenter:** an account that can read the inventory and download datastore files. For end-to-end checksums, SSH enabled on ESXi.
-- **Proxmox:** API access (`root@pam`) plus SSH as root with a key (`ssh-copy-id root@<node>`). This is the account that runs `qm` and `qemu-img`.
-- **Hyper-V** (connection test and inventory now, migration next): WinRM enabled (`Enable-PSRemoting`).
+- **ESX 3.x / 4.x (SSH):** SSH with root login allowed (`/etc/ssh/sshd_config`: `PermitRootLogin yes`, then `service sshd restart`). Add every ESX host that holds VMs as its own connection; VirtualCenter itself is not needed. Ferry uses your system's OpenSSH with the old algorithms these hosts need, for that connection only.
+- **ESXi / vCenter 5.x+ (API):** an account that can read the inventory and download datastore files.
+- **Proxmox VE (single node or cluster):** API access (`root@pam`) plus key-based SSH as root to every node you migrate to (`ssh-copy-id root@<node-ip>`). Ferry checks the chosen node is online, the cluster has quorum, the node has enough CPU and RAM, and the storage (local, NFS/NAS ...) is active on that node. On NFS and other file storages, disks are stored as qcow2 so snapshots work.
+- **Hyper-V:** PowerShell remoting (`Enable-PSRemoting -Force`), file sharing with the admin shares (`C$`, `D$`), and a local administrator account. Ferry checks logical CPUs, free and total RAM, the virtual switch, free space on the chosen volume (disks plus one temporary full-size copy), and that the VM name and folder are free. BIOS VMs become Generation 1 and UEFI VMs Generation 2. Old guests (Windows 2000/2003/XP, RHEL ≤ 5 …) get a legacy network adapter and IDE disks so they boot without integration services.
+
+### How copies are verified
+
+| Route | Checks |
+|---|---|
+| ESX 3.x → Proxmox | SHA-256 computed while streaming = SHA-256 of the copy on the node; imported disk = copy (`qemu-img compare`) |
+| ESXi API → Proxmox | size; imported disk = copy (`qemu-img compare`); optional hash on the ESXi host |
+| any → Hyper-V | SHA-256 while streaming = SHA-256 of the file on the host; VHDX content (read-only mount) = source |
 
 ### Windows guests
 

@@ -124,20 +124,27 @@ class ConnectionDialog(QDialog):
 
     def _type_changed(self):
         t = self.type.currentData()
+        self._show("port", True)
+        self._show("verify_ssl", t in ("vmware", "proxmox", "hyperv"))
         self._show("legacy_tls", t == "vmware")
         self._show("node", t == "proxmox")
         self._show("staging", t == "proxmox")
         self._show("ssh_user", t in ("proxmox", "vmware"))
-        self._show("ssh_key", t in ("proxmox", "vmware"))
+        self._show("ssh_key", t in ("proxmox", "vmware", "esxssh"))
         self._show("transport", t == "hyperv")
         if not self.original:
-            self.user.setPlaceholderText({"vmware": "root or administrator@vsphere.local", "proxmox": "root@pam",
-                                          "hyperv": "DOMAIN\\administrator"}[t])
+            self.user.setPlaceholderText({"vmware": "root or administrator@vsphere.local", "esxssh": "root",
+                                          "proxmox": "root@pam", "hyperv": "HOSTNAME\\Administrator or DOMAIN\\admin"}[t])
+            self.port.setSpecialValueText({"esxssh": "22"}.get(t, "default"))
         self.hint.setText({
-            "vmware": "SSH is optional for VMware: fill it in only if you want end-to-end checksums (SSH must be enabled on the ESXi host).",
-            "proxmox": "Ferry uses the Proxmox API plus SSH as root on the node to copy, import and verify disks. "
-                       "Set up key-based SSH first (ssh-copy-id root@node).",
-            "hyperv": "The Hyper-V host needs PowerShell remoting enabled (Enable-PSRemoting). Migration to/from Hyper-V arrives in the next version.",
+            "vmware": "For ESXi 5.x and newer, or vCenter 5.x and newer. SSH is optional: fill it in only for extra source-side checksums.",
+            "esxssh": "For old ESX 3.x / 4.x hosts (VirtualCenter 2.x era). Ferry connects to the ESX host itself over SSH, so add "
+                      "each host that holds VMs. Root SSH login must be allowed on the host: in /etc/ssh/sshd_config set "
+                      "PermitRootLogin yes, then run: service sshd restart.",
+            "proxmox": "Ferry uses the Proxmox API plus SSH as root to the nodes to copy, import and verify disks. "
+                       "Set up key login to every node you will migrate to: ssh-copy-id root@<node-ip>.",
+            "hyperv": "The host needs PowerShell remoting (Enable-PSRemoting -Force) and file sharing with admin shares (C$, D$). "
+                      "Use a local administrator account.",
         }[t])
         self.adjustSize()
 
@@ -169,8 +176,9 @@ class ConnectionDialog(QDialog):
             verify_ssl=self.verify_ssl.isChecked(),
             legacy_tls=self.legacy_tls.isChecked() if t == "vmware" else False,
             node=(self.node.text().strip() or None) if t == "proxmox" else None,
-            ssh_user=(self.ssh_user.text().strip() or ("root" if t == "proxmox" else None)) if t != "hyperv" else None,
+            ssh_user=(self.ssh_user.text().strip() or ("root" if t == "proxmox" else None)) if t in ("proxmox", "vmware") else None,
             ssh_key=(self.ssh_key.text().strip() or None) if t != "hyperv" else None,
+            ssh_port=22,
             staging_dir=(self.staging.text().strip() or None) if t == "proxmox" else None,
             transport=self.transport.currentText(),
         )
@@ -185,7 +193,7 @@ class ConnectionDialog(QDialog):
             return "Enter the host."
         if not ep.user:
             return "Enter the username."
-        if not self.original and not self.password.text():
+        if not self.original and not self.password.text() and not (ep.type == "esxssh" and ep.ssh_key):
             return "Enter the password."
         return None
 
@@ -251,7 +259,7 @@ class ConnectionsPage(QWidget):
         row.addStretch()
         row.addWidget(self.btn_test_all)
 
-        self.empty = QLabel("No connections yet. Add your VMware host and your Proxmox node to get started.")
+        self.empty = QLabel("No connections yet. Add your VMware/ESX hosts, your Proxmox cluster and your Hyper-V host to get started.")
         self.empty.setObjectName("muted")
         self.empty.setAlignment(Qt.AlignCenter)
         self.banner = Banner()

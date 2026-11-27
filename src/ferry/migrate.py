@@ -1,52 +1,62 @@
-"""Plan and run a VMware -> Proxmox migration.
+"""Plan and run migrations.
 
-Data path: the Proxmox node pulls each flat VMDK straight from ESXi/vCenter
-over HTTPS into a staging file, so the machine running Ferry only
-orchestrates and needs almost no disk space of its own.
+Routes
+  VMware API (ESXi/vCenter) -> Proxmox : the Proxmox node pulls each flat VMDK over HTTPS (fastest)
+  ESX 3.x/4.x over SSH      -> Proxmox : Ferry relays ESX `cat` -> node `dd`, hashing on the fly
+  any VMware source         -> Hyper-V : Ferry relays into a .raw over SMB, adds a VHD footer,
+                                         Windows converts it to VHDX, Ferry verifies the content
 
-Per disk:  download -> size check -> (optional) end-to-end checksum ->
-           qm disk import -> attach -> qemu-img compare -> delete staging file
+Every route: pre-flight checks first (nothing is changed until they pass),
+then per disk copy -> verify -> import/convert -> verify, then VM creation,
+optional boot test, JSON report, and rollback if anything fails.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import ntpath
+import re
 import shlex
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .connectors.proxmox import ProxmoxConnector
-from .connectors.vmware import VMwareConnector
 from .events import Cancelled, Events
 from .models import OSFamily, VMSpec, human
 from .preflight import FAIL, OK, WARN, Check, PreflightResult, SpaceInputs, source_checks, space_checks
+from .transfer import SSHFileSink, relay
+from .vhd import footer
 
 THIN_TYPES = {"lvmthin", "zfspool", "rbd", "dir", "nfs", "cifs"}
 REPORT_DIR = Path.home() / ".local" / "share" / "ferry" / "reports"
+OLD_GUEST = re.compile(r"win(95|98|nt|2000|xp|net|vista|longhorn)|rhel[2-5]\b|rhel[2-5]_|sles(9|10)|other24|redhat|mandrake|turbolinux|suse\b", re.I)
 
 
 @dataclass
 class Options:
-    storage: str
-    bridge: str = "vmbr0"
+    storage: str                      # Proxmox storage id, or Hyper-V volume like "D:"
+    bridge: str = "vmbr0"             # Proxmox bridge, or Hyper-V virtual switch
+    node: str | None = None           # Proxmox target node (cluster)
     new_name: str | None = None
-    disk_bus: str | None = None       # scsi | sata | ide; default by OS
-    nic_model: str | None = None      # virtio | e1000 | e1000e | vmxnet3; default by OS
+    disk_bus: str | None = None       # Proxmox: scsi | sata | ide; default by OS
+    nic_model: str | None = None      # Proxmox: virtio | e1000 | e1000e | vmxnet3; default by OS
+    legacy_nic: bool | None = None    # Hyper-V: None = automatic for old guests
     keep_mac: bool = True
     shutdown: bool = False
     keep_staging: bool = False
     margin: float = 0.10
     use_used_size: bool = False
-    checksum: bool = False            # end-to-end hash (needs SSH to ESXi)
+    checksum: bool = False            # extra hash on the source host itself
+    verify_converted: bool = True     # Hyper-V: hash the VHDX content after conversion
     boot_test: bool = False
     boot_timeout: int = 300
     rollback_on_fail: bool = True
 
     def bus_for(self, spec: VMSpec) -> str:
-        # Windows has no VirtIO drivers out of the box: SATA boots everywhere.
         return self.disk_bus or ("sata" if spec.os_family == OSFamily.WINDOWS else "scsi")
 
     def nic_for(self, spec: VMSpec) -> str:
@@ -60,8 +70,9 @@ class DiskResult:
     volume: str = ""
     downloaded_bytes: int = 0
     size_match: bool | None = None
-    checksum_match: bool | None = None
-    compare_identical: bool | None = None
+    checksum_match: bool | None = None      # end-to-end hash: what left the source == what landed
+    compare_identical: bool | None = None   # after import/conversion: final disk == copied data
+    sha256: str = ""
     seconds: float = 0.0
 
 
@@ -72,7 +83,7 @@ class Report:
     destination: str
     started: str
     ferry_version: str = __version__
-    vmid: int | None = None
+    vmid: int | str | None = None
     preflight: list[dict] = field(default_factory=list)
     disks: list[DiskResult] = field(default_factory=list)
     boot: str = "not tested"
@@ -84,84 +95,267 @@ class Report:
     def save(self) -> Path:
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = self.started.replace(":", "").replace("-", "")[:15]
-        path = REPORT_DIR / f"{stamp}-{self.vm}.json"
+        path = REPORT_DIR / f"{stamp}-{re.sub(r'[^A-Za-z0-9._-]', '_', self.vm)}.json"
         self.path = str(path)
         data = {**self.__dict__, "disks": [d.__dict__ for d in self.disks]}
         path.write_text(json.dumps(data, indent=2))
         return path
 
 
-# --------------------------------------------------------------------------
-def plan(src: VMwareConnector, dst: ProxmoxConnector, vm_name: str, opt: Options) -> tuple[VMSpec, PreflightResult]:
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe(check_name: str, fn, hint: str = ""):
+    """Run a probe; turn an exception into a failed check instead of a crash."""
+    try:
+        return fn(), None
+    except Exception as e:  # noqa: BLE001
+        return None, Check(check_name, FAIL, f"{e}{(' — ' + hint) if hint else ''}"[:400])
+
+
+def cpu_mem_checks(spec: VMSpec, cpus: int, mem_total: int, mem_free: int, where: str) -> list[Check]:
+    need = spec.memory_mb * 1024 * 1024
+    out = [Check("CPU on destination", OK if spec.cpus <= cpus else FAIL,
+                 f"VM has {spec.cpus} vCPU, {where} has {cpus} logical CPUs")]
+    if need > mem_total:
+        out.append(Check("Memory on destination", FAIL, f"VM needs {human(need)}, {where} only has {human(mem_total)} in total"))
+    elif need > mem_free:
+        out.append(Check("Memory on destination", WARN, f"VM needs {human(need)}, {where} has {human(mem_free)} free now "
+                                                         "(it can be migrated, but free RAM before starting it)"))
+    else:
+        out.append(Check("Memory on destination", OK, f"VM needs {human(need)}, {where} has {human(mem_free)} free"))
+    return out
+
+
+# ============================================================================ plan
+def plan(src, dst, vm_name: str, opt: Options) -> tuple[VMSpec, PreflightResult]:
     spec = src.get_vm(vm_name)
     pf = PreflightResult()
     pf.add(*source_checks(spec, opt.shutdown))
-
-    # destination storage
-    pools = {p.name: p for p in dst.storage()}
-    if opt.storage not in pools:
-        pf.add(Check("Destination storage exists", FAIL, f"'{opt.storage}' not found; available: {', '.join(pools) or 'none'}"))
-        return spec, pf
-    pool = pools[opt.storage]
-    pf.add(Check("Destination storage exists", OK, f"{pool.name} ({pool.kind}), {human(pool.free_bytes)} free"))
-
-    staging_free = dst.ssh.free_bytes(dst.staging_dir)
-    spath = dst.storage_path(opt.storage)
-    same_fs = bool(spath) and dst.ssh.device_of(spath) == dst.ssh.device_of(dst.staging_dir)
-    pf.add(*space_checks(spec, SpaceInputs(
-        target_free=pool.free_bytes,
-        staging_free=staging_free,
-        same_filesystem=same_fs,
-        keep_staging=opt.keep_staging,
-        margin=opt.margin,
-        thin_target=pool.kind in THIN_TYPES,
-        use_used_size=opt.use_used_size,
-    )))
-
-    # memory on the node (warning only: VM may not be started right away)
-    node = dst.api.nodes(dst.node).status.get()
-    free_mem = int(node["memory"]["free"])
-    need_mem = spec.memory_mb * 1024 * 1024
-    pf.add(Check("Destination node memory", OK if free_mem >= need_mem else WARN,
-                 f"VM needs {human(need_mem)}, node has {human(free_mem)} free"))
-
-    name = opt.new_name or spec.name
-    pf.add(Check("Name free on destination", FAIL if dst.vm_exists(name) else OK,
-                 f"a VM named '{name}' already exists; use --name" if dst.vm_exists(name) else name))
-
-    # tools present on the node
-    missing = [t for t in ("curl", "qemu-img", "dd") if dst.ssh.run(f"command -v {t}", check=False).code != 0]
-    pf.add(Check("Tools on Proxmox node", FAIL if missing else OK, f"missing: {', '.join(missing)}" if missing else "curl, qemu-img, dd"))
-
-    if opt.checksum and not src.ep.ssh_user:
-        pf.add(Check("End-to-end checksum", FAIL, "set ssh_user on the VMware endpoint and enable SSH on ESXi"))
-
-    bus, nic = opt.bus_for(spec), opt.nic_for(spec)
-    pf.add(Check("Hardware mapping", OK, f"{spec.firmware.value.upper()}, disks on {bus}, NICs {nic}"
-                 + (", MACs kept" if opt.keep_mac else ", new MACs")))
-    if spec.os_family == OSFamily.WINDOWS and (bus == "scsi" or nic == "virtio"):
-        pf.add(Check("Windows drivers", WARN, "VirtIO selected: the guest needs VirtIO drivers installed first or it won't boot / have network"))
+    if any(d.capacity_bytes % 512 for d in spec.disks):
+        pf.add(Check("Disk sizes", FAIL, "a disk size is not a multiple of 512 bytes"))
+    if dst.platform == "proxmox":
+        _plan_proxmox(src, dst, spec, opt, pf)
+    elif dst.platform == "hyperv":
+        _plan_hyperv(src, dst, spec, opt, pf)
+    else:
+        pf.add(Check("Destination", FAIL, f"{dst.platform} is not a supported destination yet"))
     return spec, pf
 
 
-# --------------------------------------------------------------------------
+def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> None:
+    if opt.node:
+        dst.set_node(opt.node)
+    (q, err) = _safe("Cluster quorum", dst.cluster_quorate)
+    if err:
+        pf.add(err)
+    else:
+        pf.add(Check("Cluster quorum", OK if q[0] else FAIL, q[1] + ("" if q[0] else " — cluster has no quorum, VM creation would fail")))
+    nodes = {n["name"]: n for n in dst.nodes()}
+    n = nodes.get(dst.node)
+    if not n or n["status"] != "online":
+        pf.add(Check("Target node online", FAIL, f"node '{dst.node}' is {n['status'] if n else 'not found'}"))
+        return
+    pf.add(Check("Target node online", OK, f"{dst.node} ({dst.ssh_host})"))
+    ns = dst.node_status()
+    pf.add(*cpu_mem_checks(spec, ns["cpus"], ns["mem_total"], ns["mem_free"], f"node {dst.node}"))
+
+    pools = {p.name: p for p in dst.storage()}
+    if opt.storage not in pools:
+        pf.add(Check("Destination storage", FAIL, f"'{opt.storage}' is not available on {dst.node}; available: {', '.join(pools) or 'none'}"))
+        return
+    pool = pools[opt.storage]
+    st, err = _safe("Destination storage", lambda: dst.storage_status(opt.storage))
+    if err:
+        pf.add(err)
+        return
+    if not st.get("active"):
+        pf.add(Check("Destination storage", FAIL, f"{pool.name} ({pool.kind}) is not active on {dst.node} — is the NAS reachable/mounted?"))
+        return
+    fmt = dst.disk_format(opt.storage)
+    pf.add(Check("Destination storage", OK, f"{pool.name} ({pool.kind}{', shared' if pool.shared else ''}) active, "
+                                            f"{human(int(st.get('avail', pool.free_bytes)))} free; disks stored as {fmt}"))
+
+    staging_free, err = _safe("SSH to Proxmox node", lambda: dst.ssh.free_bytes(dst.staging_dir),
+                              f"set up key login: ssh-copy-id root@{dst.ssh_host}")
+    if err:
+        pf.add(err)
+        return
+    spath = dst.storage_path(opt.storage)
+    same_fs = bool(spath) and dst.ssh.device_of(spath) == dst.ssh.device_of(dst.staging_dir)
+    pf.add(*space_checks(spec, SpaceInputs(
+        target_free=int(st.get("avail", pool.free_bytes)), staging_free=staging_free, same_filesystem=same_fs,
+        keep_staging=opt.keep_staging, margin=opt.margin, thin_target=pool.kind in THIN_TYPES, use_used_size=opt.use_used_size,
+    )))
+
+    name = opt.new_name or spec.name
+    exists = dst.vm_exists(name)
+    pf.add(Check("Name free on destination", FAIL if exists else OK, f"a VM named '{name}' already exists; choose another name" if exists else name))
+
+    need_tools = ["qemu-img", "dd", "sha256sum"] + (["curl"] if src.platform == "vmware" else [])
+    missing = [t for t in need_tools if dst.ssh.run(f"command -v {t}", check=False).code != 0]
+    pf.add(Check("Tools on Proxmox node", FAIL if missing else OK, f"missing: {', '.join(missing)}" if missing else ", ".join(need_tools)))
+
+    if src.platform != "vmware":
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
+                            *(["-i", str(Path(dst.ep.ssh_key).expanduser())] if dst.ep.ssh_key else []),
+                            f"{dst.ep.ssh_user or 'root'}@{dst.ssh_host}", "true"], capture_output=True, text=True)
+        pf.add(Check("Data path: this computer → node", OK if r.returncode == 0 else FAIL,
+                     "key-based SSH works" if r.returncode == 0 else
+                     f"key-based SSH to {dst.ssh_host} failed — run: ssh-copy-id root@{dst.ssh_host}  ({r.stderr.strip()[:120]})"))
+    if opt.checksum and src.platform == "vmware" and not src.ep.ssh_user:
+        pf.add(Check("Source checksum", FAIL, "set an SSH user on the VMware connection and enable SSH on ESXi"))
+
+    bus, nic = opt.bus_for(spec), opt.nic_for(spec)
+    pf.add(Check("Hardware mapping", OK, f"{spec.firmware.value.upper()}, disks on {bus}, NICs {nic} on {opt.bridge}"
+                 + (", MACs kept" if opt.keep_mac else ", new MACs")))
+    if spec.os_family == OSFamily.WINDOWS and (bus == "scsi" or nic == "virtio"):
+        pf.add(Check("Windows drivers", WARN, "VirtIO selected: the guest needs VirtIO drivers installed first or it won't boot / have network"))
+    if OLD_GUEST.search(spec.guest_id or ""):
+        pf.add(Check("Old guest OS", WARN, f"{spec.guest_id}: use IDE/SATA disks and e1000 network for best compatibility"))
+
+
+def hv_layout(spec: VMSpec, opt: Options) -> tuple[int, bool, list[tuple[str, int, int]]]:
+    """Generation, legacy NIC, and (controller, number, location) per disk."""
+    gen = 2 if spec.firmware.value == "uefi" else 1
+    old = bool(OLD_GUEST.search(spec.guest_id or ""))
+    legacy = opt.legacy_nic if opt.legacy_nic is not None else (gen == 1 and old)
+    if gen == 2:
+        slots = [("SCSI", 0, i) for i in range(len(spec.disks))]
+    else:
+        ide = [("IDE", 0, 0), ("IDE", 0, 1), ("IDE", 1, 1)]
+        slots = [ide[i] if i < 3 else ("SCSI", 0, i - 3) for i in range(len(spec.disks))]
+    return gen, legacy, slots
+
+
+def _plan_hyperv(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> None:
+    info, err = _safe("Hyper-V host", dst.host_info, "is the Hyper-V role installed and PowerShell remoting enabled?")
+    if err:
+        pf.add(err)
+        return
+    pf.add(Check("Hyper-V host", OK, f"{info.get('Caption', '')} (build {info.get('Build')})"))
+    pf.add(*cpu_mem_checks(spec, int(info["LPs"]), int(info["MemTotal"]), int(info["MemFree"]), "the host"))
+
+    gen, legacy, slots = hv_layout(spec, opt)
+    if gen == 2 and int(info.get("Build") or 0) < 9600:
+        pf.add(Check("VM generation", FAIL, "the VM uses UEFI (needs Generation 2), which needs Windows Server 2012 R2 or newer"))
+    else:
+        pf.add(Check("VM generation", OK, f"Generation {gen} ({'UEFI' if gen == 2 else 'BIOS'})"))
+
+    switches = info.get("Switches") or []
+    pf.add(Check("Virtual switch", OK if opt.bridge in switches else FAIL,
+                 opt.bridge if opt.bridge in switches else f"'{opt.bridge}' not found; available: {', '.join(switches) or 'none'}"))
+    name = opt.new_name or spec.name
+    taken = name in (info.get("VMs") or [])
+    pf.add(Check("Name free on destination", FAIL if taken else OK, f"a VM named '{name}' already exists; choose another name" if taken else name))
+
+    vols = {p.name.upper(): p for p in dst.storage()}
+    vol = vols.get(opt.storage.upper()[:2])
+    if not vol:
+        pf.add(Check("Destination volume", FAIL, f"'{opt.storage}' not found; available: {', '.join(vols) or 'none'}"))
+        return
+    m = 1 + opt.margin
+    sizes = [d.capacity_bytes for d in spec.disks]
+    final = [d.used_bytes if (opt.use_used_size and d.used_bytes) else d.capacity_bytes for d in spec.disks]
+    # each disk lands as a full-size .vhd first, is converted to a dynamic .vhdx, then the .vhd is deleted
+    need = int((sum(final) + max(sizes, default=0)) * m)
+    pf.add(Check("Destination volume space", OK if vol.free_bytes >= need else FAIL,
+                 f"{vol.name} needs {human(need)} (disks + one temporary full-size copy), free {human(vol.free_bytes)}"))
+
+    root = dst.vm_root(vol.name, name)
+    busy, err = _safe("VM folder", lambda: dst.dir_has_files(root),
+                      "SMB to the admin share failed: enable File and Printer Sharing and use an administrator account")
+    if err:
+        pf.add(err)
+        return
+    pf.add(Check("VM folder (SMB)", FAIL if busy else OK, f"{root} already exists and is not empty" if busy else f"{root} — reachable over SMB"))
+
+    places = ", ".join(f"{c} {n}:{l}" for c, n, l in slots)
+    pf.add(Check("Hardware mapping", OK, f"Gen {gen}, disks on {places}; NICs {'legacy' if legacy else 'synthetic'} on {opt.bridge}"
+                 + (", MACs kept" if opt.keep_mac else ", new MACs")))
+    if OLD_GUEST.search(spec.guest_id or ""):
+        pf.add(Check("Old guest OS", WARN, f"{spec.guest_id} has no Hyper-V integration services: using a legacy network adapter "
+                                           "and IDE disks so it can boot and reach the network" if gen == 1 else
+                                           f"{spec.guest_id}: needs integration services for Generation 2"))
+        if len(spec.disks) > 3 and gen == 1:
+            pf.add(Check("Disks beyond IDE", WARN, "more than 3 disks: the extra disks go on SCSI, which old guests can't see "
+                                                   "until integration services are installed"))
+
+
+# ============================================================================ run
+def run(src, dst, vm_name: str, opt: Options, ev: Events | None = None) -> Report:
+    ev = ev or Events()
+    dest_desc = (f"{dst.ep.name}/{opt.node or getattr(dst, 'node', '')}:{opt.storage}" if dst.platform == "proxmox"
+                 else f"{dst.ep.name}:{opt.storage}")
+    rep = Report(vm=vm_name, source=src.ep.name, destination=dest_desc, started=_now())
+    ev.stage("Running pre-flight checks")
+    try:
+        spec, pf = plan(src, dst, vm_name, opt)
+    except Exception as e:  # noqa: BLE001
+        rep.result, rep.error, rep.finished = "aborted", f"pre-flight could not run: {e}", _now()
+        return rep
+    rep.preflight = [c.__dict__ for c in pf.checks]
+    if not pf.passed:
+        rep.result, rep.error, rep.finished = "aborted", "pre-flight checks failed", _now()
+        return rep
+    try:
+        if spec.power_state != "off":
+            ev.stage(f"Shutting down {spec.name} on the source")
+            src.shutdown(spec.name)
+        if opt.new_name:
+            spec.name = opt.new_name
+        if dst.platform == "proxmox":
+            _run_proxmox(src, dst, spec, opt, ev, rep)
+        else:
+            _run_hyperv(src, dst, spec, opt, ev, rep)
+        rep.result = "success"
+        ev.log("Migration finished", "ok")
+    except Exception as exc:  # noqa: BLE001
+        rep.result = "cancelled" if isinstance(exc, Cancelled) else "failed"
+        rep.error = str(exc)
+        ev.log(rep.error, "error")
+        if opt.rollback_on_fail and rep.vmid is not None:
+            ev.stage("Rolling back: removing the half-built VM")
+            try:
+                _rollback(dst, spec, opt, rep)
+            except Exception as e2:  # noqa: BLE001
+                rep.error += f" | rollback failed: {e2}"
+    finally:
+        rep.finished = _now()
+    return rep
+
+
+def _rollback(dst, spec, opt, rep):
+    if dst.platform == "proxmox":
+        vmid = int(rep.vmid)
+        if dst.status(vmid) == "running":
+            dst.stop(vmid)
+            time.sleep(5)
+        dst.api.nodes(dst.node).qemu(vmid).delete(purge=1, **{"destroy-unreferenced-disks": 1})
+        if not opt.keep_staging:
+            dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{vmid}-disk*.raw", check=False)
+    else:
+        dst.remove_vm(spec.name)
+        dst.remove_tree(str(rep.vmid))  # for Hyper-V, vmid holds the VM folder Ferry created
+
+
+# ---------------------------------------------------------------------------- proxmox
 def _curl_config(user: str, password: str) -> str:
     esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')  # noqa: E731
     return f'user = "{esc(user)}:{esc(password)}"\n'
 
 
-def _download(src: VMwareConnector, dst: ProxmoxConnector, url: str, target: str, size: int, label: str, ev: Events) -> None:
+def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Events) -> None:
+    """VMware API source: the Proxmox node downloads the flat VMDK itself."""
     ssh = dst.ssh
     cfg = f"{dst.staging_dir}/.ferry-curl-{int(time.time())}"
     ssh.write_file(cfg, _curl_config(src.ep.user, src.ep.password()))
     tls = "--tlsv1.0 --ciphers 'DEFAULT:@SECLEVEL=0' " if src.ep.legacy_tls else ""
-    inner = (
-        f"set -o pipefail; curl -sS --fail -k {tls}-K {shlex.quote(cfg)} {shlex.quote(url)} "
-        f"| dd of={shlex.quote(target)} bs=4M iflag=fullblock conv=sparse status=none"
-    )
-    cmd = f"bash -c {shlex.quote(inner)}"
+    inner = (f"set -o pipefail; curl -sS --fail -k {tls}-K {shlex.quote(cfg)} {shlex.quote(url)} "
+             f"| dd of={shlex.quote(target)} bs=4M iflag=fullblock conv=sparse status=none")
     try:
-        chan = ssh.start(cmd)
+        chan = ssh.start(f"bash -c {shlex.quote(inner)}")
         ev.progress(label, 0, size)
         while not chan.exit_status_ready():
             if ev.is_cancelled():
@@ -182,8 +376,19 @@ def _download(src: VMwareConnector, dst: ProxmoxConnector, url: str, target: str
         ssh.run(f"rm -f {shlex.quote(cfg)}", check=False)
 
 
-def _source_checksum(src: VMwareConnector, disk) -> tuple[str, str]:
-    """Hash the flat file on the ESXi host itself (busybox has sha256sum on 6.x+, md5sum everywhere)."""
+def _relay_to_node(src, dst, disk, target: str, label: str, ev: Events) -> str:
+    sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, dst.ep.ssh_key, dst.ep.ssh_port)
+    try:
+        with src.open_stream(disk) as stream:
+            digest = relay(stream, sink.write, disk.capacity_bytes, label, ev)
+        sink.close()
+        return digest
+    except BaseException:
+        sink.abort()
+        raise
+
+
+def _source_checksum_vmware(src, disk) -> tuple[str, str]:
     from .sshrun import SSH
 
     path = f"/vmfs/volumes/{disk.extra['datastore']}/{disk.extra['flat']}"
@@ -195,114 +400,77 @@ def _source_checksum(src: VMwareConnector, disk) -> tuple[str, str]:
     raise RuntimeError("No sha256sum/md5sum on the ESXi host")
 
 
-def run(src: VMwareConnector, dst: ProxmoxConnector, vm_name: str, opt: Options, ev: Events | None = None) -> Report:
-    ev = ev or Events()
-    rep = Report(vm=vm_name, source=src.ep.name, destination=f"{dst.ep.name}/{dst.node}:{opt.storage}",
-                 started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    ev.stage("Running pre-flight checks")
-    spec, pf = plan(src, dst, vm_name, opt)
-    rep.preflight = [c.__dict__ for c in pf.checks]
-    if not pf.passed:
-        rep.result, rep.error = "aborted", "pre-flight checks failed"
-        rep.finished = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        rep.save()
-        return rep
-
-    vmid = None
-    try:
-        if spec.power_state != "off":
-            ev.stage(f"Shutting down {spec.name} on the source")
-            src.shutdown(spec.name)
-
-        vmid = dst.next_vmid()
-        rep.vmid = vmid
-        if opt.new_name:
-            spec.name = opt.new_name
+def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) -> None:
+    if opt.node:
+        dst.set_node(opt.node)
+    ev.check_cancel()
+    vmid = dst.next_vmid()
+    rep.vmid = vmid
+    ev.stage(f"Creating VM {vmid} ({spec.name}) on {dst.node}")
+    dst.create_vm(vmid, spec, opt.storage, opt.bridge, opt.nic_for(spec), opt.keep_mac)
+    fmt = dst.disk_format(opt.storage)
+    bus = opt.bus_for(spec)
+    first = None
+    for i, disk in enumerate(spec.disks):
         ev.check_cancel()
-        ev.stage(f"Creating VM {vmid} ({spec.name}) on {dst.node}")
-        dst.create_vm(vmid, spec, opt.storage, opt.bridge, opt.nic_for(spec), opt.keep_mac)
+        n = f"{disk.label} ({i + 1} of {len(spec.disks)})"
+        t0 = time.time()
+        dr = DiskResult(disk.label, disk.capacity_bytes)
+        rep.disks.append(dr)
+        staged = f"{dst.staging_dir}/{vmid}-disk{i}.raw"
+        ev.stage(f"Copying {n}")
+        if src.platform == "vmware":
+            _node_pull(src, dst, src.disk_url(disk), staged, disk.capacity_bytes, disk.label, ev)
+        else:
+            dr.sha256 = _relay_to_node(src, dst, disk, staged, disk.label, ev)
+        ev.log(f"{disk.label}: copy finished")
 
-        bus = opt.bus_for(spec)
-        first_slot = None
-        for i, disk in enumerate(spec.disks):
-            ev.check_cancel()
-            n = f"{disk.label} ({i + 1} of {len(spec.disks)})"
-            ev.stage(f"Copying {n}")
-            t0 = time.time()
-            dr = DiskResult(disk.label, disk.capacity_bytes)
-            rep.disks.append(dr)
-            staged = f"{dst.staging_dir}/{vmid}-disk{i}.raw"
+        dr.downloaded_bytes = int(dst.ssh.run(f"stat -c %s {shlex.quote(staged)}").stdout.strip())
+        dr.size_match = dr.downloaded_bytes == disk.capacity_bytes
+        if not dr.size_match:
+            raise RuntimeError(f"{disk.label}: got {dr.downloaded_bytes} bytes, expected {disk.capacity_bytes}")
 
-            _download(src, dst, src.disk_url(disk), staged, disk.capacity_bytes, disk.label, ev)
-            ev.log(f"{disk.label}: copy finished")
+        if dr.sha256:
+            ev.stage(f"Verifying {n}: SHA-256 of the copy on the node")
+            got = dst.ssh.run(f"sha256sum {shlex.quote(staged)}", timeout=None).stdout.split()[0]
+            dr.checksum_match = got == dr.sha256
+            if not dr.checksum_match:
+                raise RuntimeError(f"{disk.label}: SHA-256 mismatch (sent {dr.sha256[:16]}…, landed {got[:16]}…)")
+            ev.log(f"{disk.label}: SHA-256 matches what was read from the source", "ok")
+        elif opt.checksum:
+            ev.stage(f"Checksumming {n} on source and destination")
+            tool, src_hash = _source_checksum_vmware(src, disk)
+            got = dst.ssh.run(f"{tool} {shlex.quote(staged)}", timeout=None).stdout.split()[0]
+            dr.checksum_match = src_hash == got
+            if not dr.checksum_match:
+                raise RuntimeError(f"{disk.label}: {tool} mismatch (source {src_hash}, destination {got})")
+            ev.log(f"{disk.label}: {tool} matches the source", "ok")
 
-            # check 1: size
-            dr.downloaded_bytes = int(dst.ssh.run(f"stat -c %s {shlex.quote(staged)}").stdout.strip())
-            dr.size_match = dr.downloaded_bytes == disk.capacity_bytes
-            if not dr.size_match:
-                raise RuntimeError(f"{disk.label}: got {dr.downloaded_bytes} bytes, expected {disk.capacity_bytes}")
+        ev.check_cancel()
+        ev.stage(f"Importing {n} into {opt.storage} as {fmt}")
+        dr.volume = dst.import_disk(vmid, staged, opt.storage, fmt)
+        slot = f"{bus}{i}"
+        dst.attach_disk(vmid, slot, dr.volume)
+        first = first or slot
+        ev.log(f"{disk.label}: imported as {dr.volume}, attached as {slot}")
 
-            # check 2 (optional): end-to-end hash, source file vs staged file
-            if opt.checksum:
-                ev.stage(f"Checksumming {n} on source and destination")
-                tool, src_hash = _source_checksum(src, disk)
-                dst_hash = dst.ssh.run(f"{tool} {shlex.quote(staged)}", timeout=None).stdout.split()[0]
-                dr.checksum_match = src_hash == dst_hash
-                if not dr.checksum_match:
-                    raise RuntimeError(f"{disk.label}: {tool} mismatch (source {src_hash}, destination {dst_hash})")
-                ev.log(f"{disk.label}: {tool} matches source ({src_hash[:16]}…)")
-
-            ev.check_cancel()
-            ev.stage(f"Importing {n} into {opt.storage}")
-            dr.volume = dst.import_disk(vmid, staged, opt.storage)
-            slot = f"{bus}{i}"
-            dst.attach_disk(vmid, slot, dr.volume)
-            first_slot = first_slot or slot
-
-            # check 3: block-by-block compare of staged copy vs imported volume
-            ev.log(f"{disk.label}: imported as {dr.volume}, attached as {slot}")
-            ev.stage(f"Verifying {n} block by block")
-            target_path = dst.volume_path(dr.volume)
-            cmp = dst.ssh.run(f"qemu-img compare -f raw -F raw {shlex.quote(staged)} {shlex.quote(target_path)}",
-                              check=False, timeout=None)
-            dr.compare_identical = cmp.code == 0
-            if cmp.code != 0:
-                raise RuntimeError(f"{disk.label}: qemu-img compare reported a difference or error: {cmp.stdout or cmp.stderr}")
-            ev.log(f"{disk.label}: verified identical to the source copy", "ok")
-
-            if not opt.keep_staging:
-                dst.ssh.run(f"rm -f {shlex.quote(staged)}", check=False)
-            dr.seconds = round(time.time() - t0, 1)
-
-        if first_slot:
-            dst.set_boot(vmid, first_slot)
-
-        if opt.boot_test:
-            rep.boot = _boot_test(dst, vmid, opt.boot_timeout, ev)
-
-        rep.result = "success"
-        ev.log("Migration finished", "ok")
-    except Exception as exc:  # noqa: BLE001
-        rep.result = "cancelled" if isinstance(exc, Cancelled) else "failed"
-        rep.error = str(exc)
-        ev.log(rep.error, "error")
-        if vmid is not None and opt.rollback_on_fail:
-            ev.stage(f"Rolling back: removing VM {vmid} from {dst.node}")
-            try:
-                if dst.status(vmid) == "running":
-                    dst.stop(vmid)
-                    time.sleep(5)
-                dst.api.nodes(dst.node).qemu(vmid).delete(purge=1, **{"destroy-unreferenced-disks": 1})
-            except Exception as e2:  # noqa: BLE001
-                rep.error += f" | rollback failed: {e2}"
-        if vmid is not None and not opt.keep_staging:
-            dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{vmid}-disk*.raw", check=False)
-    finally:
-        rep.finished = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    return rep
+        ev.stage(f"Verifying {n} block by block after import")
+        target = dst.volume_path(dr.volume)
+        cmp = dst.ssh.run(f"qemu-img compare -f raw -F {fmt} {shlex.quote(staged)} {shlex.quote(target)}", check=False, timeout=None)
+        dr.compare_identical = cmp.code == 0
+        if cmp.code != 0:
+            raise RuntimeError(f"{disk.label}: qemu-img compare reported a difference or error: {cmp.stdout or cmp.stderr}")
+        ev.log(f"{disk.label}: imported disk is identical to the copy", "ok")
+        if not opt.keep_staging:
+            dst.ssh.run(f"rm -f {shlex.quote(staged)}", check=False)
+        dr.seconds = round(time.time() - t0, 1)
+    if first:
+        dst.set_boot(vmid, first)
+    if opt.boot_test:
+        rep.boot = _boot_test_proxmox(dst, vmid, opt.boot_timeout, ev)
 
 
-def _boot_test(dst: ProxmoxConnector, vmid: int, timeout: int, ev: Events) -> str:
+def _boot_test_proxmox(dst, vmid: int, timeout: int, ev: Events) -> str:
     ev.stage(f"Boot test: starting VM {vmid}, waiting up to {timeout}s for the guest agent")
     dst.start(vmid)
     deadline = time.time() + timeout
@@ -315,3 +483,95 @@ def _boot_test(dst: ProxmoxConnector, vmid: int, timeout: int, ev: Events) -> st
     if dst.status(vmid) == "running":
         return "running, but no guest agent reply (install qemu-guest-agent, or check the console)"
     return "failed: VM is not running"
+
+
+# ---------------------------------------------------------------------------- hyper-v
+def _run_hyperv(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) -> None:
+    gen, legacy, slots = hv_layout(spec, opt)
+    root = dst.vm_root(opt.storage, spec.name)
+    vdir = ntpath.join(root, "Virtual Hard Disks")
+    ev.stage(f"Creating folder {vdir}")
+    dst.makedirs(vdir)
+    rep.vmid = root  # rollback removes this folder (it was empty/absent before)
+    paths = []
+    for i, disk in enumerate(spec.disks):
+        ev.check_cancel()
+        n = f"{disk.label} ({i + 1} of {len(spec.disks)})"
+        t0 = time.time()
+        dr = DiskResult(disk.label, disk.capacity_bytes)
+        rep.disks.append(dr)
+        base = ntpath.join(vdir, f"{spec.name}-disk{i}")
+        vhd, vhdx = base + ".vhd", base + ".vhdx"
+
+        ev.stage(f"Copying {n} to the Hyper-V host")
+        whole = hashlib.sha256()  # hash of the complete .vhd file (data + footer), for the fallback check
+        with src.open_stream(disk) as stream, dst.open_write(vhd, "wb") as out:
+            dr.sha256 = relay(stream, out.write, disk.capacity_bytes, disk.label, ev, also=(whole,))
+            tail = footer(disk.capacity_bytes)
+            out.write(tail)
+        whole.update(tail)
+        dr.downloaded_bytes = disk.capacity_bytes
+        dr.size_match = True
+        ev.log(f"{disk.label}: copied ({human(disk.capacity_bytes)}), VHD footer added")
+
+        if opt.verify_converted:
+            ev.stage(f"Verifying {n}: SHA-256 of the copy on the host")
+            got = dst.file_hash(vhd)
+            dr.checksum_match = got == whole.hexdigest()
+            if not dr.checksum_match:
+                raise RuntimeError(f"{disk.label}: the file on the Hyper-V host differs from what was read from the source")
+            ev.log(f"{disk.label}: copy on the host matches the source (SHA-256)", "ok")
+
+        ev.check_cancel()
+        ev.stage(f"Converting {n} to VHDX on the host")
+        dst.convert_to_vhdx(vhd, vhdx)
+        dr.volume = vhdx
+
+        if opt.verify_converted:
+            ev.stage(f"Verifying {n}: VHDX content after conversion (read-only mount)")
+            try:
+                got = dst.vhdx_content_hash(vhdx, disk.capacity_bytes)
+                dr.compare_identical = got == dr.sha256
+            except Exception as e:  # noqa: BLE001
+                ev.log(f"{disk.label}: could not read the VHDX through a read-only mount ({str(e)[:150]}); "
+                       "conversion is Windows' own Convert-VHD, the copy itself was verified", "warn")
+            if dr.compare_identical is False:
+                raise RuntimeError(f"{disk.label}: VHDX content differs from the source after conversion")
+            if dr.compare_identical:
+                ev.log(f"{disk.label}: VHDX content matches the source byte for byte", "ok")
+        dst.remove_file(vhd)
+        paths.append(vhdx)
+        dr.seconds = round(time.time() - t0, 1)
+
+    ev.check_cancel()
+    ev.stage(f"Creating Hyper-V VM {spec.name} (Generation {gen})")
+    dst.create_vm(spec.name, root, gen, spec.cpus, spec.memory_mb, spec.os_family)
+    for (ctrl, num, loc), p in zip(slots, paths):
+        dst.attach_disk(spec.name, p, ctrl, num, loc)
+    for nic in spec.nics or []:
+        dst.add_nic(spec.name, opt.bridge, nic.mac if opt.keep_mac else None, legacy)
+    if not spec.nics:
+        ev.log("Source VM has no network adapters; none added", "warn")
+    if gen == 2:
+        dst.set_first_boot_disk(spec.name)
+    ev.log(f"VM {spec.name} created: Gen {gen}, {spec.cpus} vCPU, {human(spec.memory_mb * 1024**2)}, "
+           f"{len(paths)} disk(s), {len(spec.nics)} {'legacy ' if legacy else ''}NIC(s)", "ok")
+    if opt.boot_test:
+        rep.boot = _boot_test_hyperv(dst, spec.name, opt.boot_timeout, ev)
+
+
+def _boot_test_hyperv(dst, name: str, timeout: int, ev: Events) -> str:
+    ev.stage(f"Boot test: starting {name}, waiting up to {timeout}s for a heartbeat")
+    dst.start(name)
+    deadline = time.time() + timeout
+    state = hb = ""
+    while time.time() < deadline:
+        if ev.is_cancelled():
+            return "skipped: cancelled by user (VM left running)"
+        state, hb = dst.heartbeat(name)
+        if hb.lower().startswith("ok"):
+            return f"passed: heartbeat {hb}"
+        time.sleep(10)
+    if state.lower() == "running":
+        return "running, but no heartbeat (normal for old guests without integration services — check the console)"
+    return f"failed: VM state is {state}"
