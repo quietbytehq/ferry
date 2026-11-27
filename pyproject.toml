@@ -11,7 +11,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Quiet Byte", email = "quietbyte.2026@gmail.com" }]
 requires-python = ">=3.10"
 dependencies = [
-  "PySide6>=6.6",
+  "PySide6-Essentials>=6.6",
   "keyring>=24",
   "pyvmomi>=8.0",
   "proxmoxer>=2.0",
