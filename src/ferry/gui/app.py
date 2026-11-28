@@ -108,8 +108,23 @@ def main():
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
     app.setWindowIcon(QIcon(str(ICON_PATH)))
+    splash = None
+    if os.environ.get("FERRY_NO_SPLASH") != "1" and os.environ.get("FERRY_SMOKE") != "1":
+        from .splash import Splash
+
+        splash = Splash()
+        splash.start()
+        app.processEvents()
     w = MainWindow()
-    w.show()
+    if splash:
+        def reveal():
+            w.show()
+            w.raise_()
+            w.activateWindow()
+
+        splash.finish(reveal)
+    else:
+        w.show()
     if os.environ.get("FERRY_SMOKE") == "1":  # used by CI: open the window, then quit
         from PySide6.QtCore import QTimer
 
