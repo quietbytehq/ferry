@@ -33,7 +33,9 @@ from .vhd import footer
 from .winopt import WinProfile, describe as win_describe, disk_opts, prepare_virtio, virtio_supported, vm_params, windows_ostype
 
 THIN_TYPES = {"lvmthin", "zfspool", "rbd", "dir", "nfs", "cifs"}
-REPORT_DIR = Path.home() / ".local" / "share" / "ferry" / "reports"
+from .paths import ferry_key, popen_kwargs, reports_dir, ssh_binary
+
+REPORT_DIR = reports_dir()
 OLD_GUEST = re.compile(r"win(95|98|nt|2000|xp|net|vista|longhorn)|rhel[2-5]\b|rhel[2-5]_|sles(9|10)|other24|redhat|mandrake|turbolinux|suse\b", re.I)
 
 
@@ -189,7 +191,7 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
                                             f"{human(int(st.get('avail', pool.free_bytes)))} free; disks stored as {fmt}"))
 
     staging_free, err = _safe("SSH to Proxmox node", lambda: dst.ssh.free_bytes(dst.staging_dir),
-                              f"set up key login: ssh-copy-id root@{dst.ssh_host}")
+                              "edit the Proxmox connection and click 'Set up SSH key'")
     if err:
         pf.add(err)
         return
@@ -213,12 +215,15 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
     pf.add(Check("Tools on Proxmox node", FAIL if missing else OK, f"missing: {', '.join(missing)}" if missing else ", ".join(need_tools)))
 
     if src.platform != "vmware":
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
-                            *(["-i", str(Path(dst.ep.ssh_key).expanduser())] if dst.ep.ssh_key else []),
-                            f"{dst.ep.ssh_user or 'root'}@{dst.ssh_host}", "true"], capture_output=True, text=True)
+        key = dst.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
+        r = subprocess.run([ssh_binary(), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
+                            *(["-i", str(Path(key).expanduser())] if key else []),
+                            f"{dst.ep.ssh_user or 'root'}@{dst.ssh_host}", "true"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, **popen_kwargs())
         pf.add(Check("Data path: this computer → node", OK if r.returncode == 0 else FAIL,
                      "key-based SSH works" if r.returncode == 0 else
-                     f"key-based SSH to {dst.ssh_host} failed — run: ssh-copy-id root@{dst.ssh_host}  ({r.stderr.strip()[:120]})"))
+                     f"key-based SSH to {dst.ssh_host} failed — edit the Proxmox connection and click 'Set up SSH key' "
+                     f"({r.stderr.strip()[:120]})"))
     if opt.checksum and src.platform == "vmware" and not src.ep.ssh_user:
         pf.add(Check("Source checksum", FAIL, "set an SSH user on the VMware connection and enable SSH on ESXi"))
 
@@ -426,7 +431,8 @@ def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Event
 
 
 def _relay_to_node(src, dst, disk, target: str, label: str, ev: Events) -> str:
-    sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, dst.ep.ssh_key, dst.ep.ssh_port)
+    key = dst.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
+    sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, key, dst.ep.ssh_port)
     try:
         with src.open_stream(disk) as stream:
             digest = relay(stream, sink.write, disk.capacity_bytes, label, ev)

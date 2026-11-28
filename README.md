@@ -46,21 +46,36 @@ Ferry is a desktop app for Linux (Windows later). It has three pages:
 
 The source VM is never modified, apart from an optional guest shutdown.
 
-## Install (from source, for now)
+## Install
+
+Download from the [latest release](https://github.com/quietbytehq/ferry/releases/latest):
+
+| System | File |
+|---|---|
+| Windows 10/11, Server 2019+ | `Ferry-<version>-Setup.exe` (installer) or `…-windows-x64-portable.zip` |
+| Ubuntu / Debian | `ferry_<version>_amd64.deb` → `sudo apt install ./ferry_<version>_amd64.deb` |
+| Any Linux | `Ferry-<version>-x86_64.AppImage` → `chmod +x` and run |
+| Snap | `sudo snap install ferry-v2v --edge`, then `sudo snap connect ferry-v2v:password-manager-service` |
+
+Windows uses its built-in OpenSSH client (Settings → Optional features → OpenSSH Client, present by default on Windows 10 1809+ and Server 2019+).
+
+From source:
 
 ```bash
-cd ~/projects/ferry
+git clone https://github.com/quietbytehq/ferry.git && cd ferry
 python3 -m venv .venv && .venv/bin/pip install -e .
-./scripts/install-launcher.sh      # adds Ferry to your applications menu
+./scripts/install-launcher.sh      # Linux: adds Ferry to your applications menu
 ```
 
-Then open **Ferry** from your app menu. AppImage, .deb and snap packages (snap name `ferry-v2v`) will follow.
+### Releasing
+
+Bump the version in `pyproject.toml`, `src/ferry/__init__.py` and `snap/snapcraft.yaml`, then push a tag `vX.Y.Z`. GitHub Actions builds the Windows installer and zip, the AppImage, .deb and snap, attaches them to a GitHub release, and publishes the snap to the `edge` channel.
 
 ### What each host needs
 
 - **ESX 3.x / 4.x (SSH):** SSH with root login allowed (`/etc/ssh/sshd_config`: `PermitRootLogin yes`, then `service sshd restart`). Add every ESX host that holds VMs as its own connection; VirtualCenter itself is not needed. Ferry uses your system's OpenSSH with the old algorithms these hosts need, for that connection only.
 - **ESXi / vCenter 5.x+ (API):** an account that can read the inventory and download datastore files.
-- **Proxmox VE (single node or cluster):** API access (`root@pam`) plus key-based SSH as root to every node you migrate to (`ssh-copy-id root@<node-ip>`). Ferry checks the chosen node is online, the cluster has quorum, the node has enough CPU and RAM, and the storage (local, NFS/NAS ...) is active on that node. On NFS and other file storages, disks are stored as qcow2 so snapshots work.
+- **Proxmox VE (single node or cluster):** API access (`root@pam`) plus key-based SSH as root. In the connection form click **Set up SSH key**: Ferry creates its own key and installs it with the root password (on a cluster, once covers every node). Ferry checks the chosen node is online, the cluster has quorum, the node has enough CPU and RAM, and the storage (local, NFS/NAS ...) is active on that node. On NFS and other file storages, disks are stored as qcow2 so snapshots work.
 - **Hyper-V:** PowerShell remoting (`Enable-PSRemoting -Force`), file sharing with the admin shares (`C$`, `D$`), and a local administrator account. Ferry checks logical CPUs, free and total RAM, the virtual switch, free space on the chosen volume (disks plus one temporary full-size copy), and that the VM name and folder are free. BIOS VMs become Generation 1 and UEFI VMs Generation 2. Old guests (Windows 2000/2003/XP, RHEL ≤ 5 …) get a legacy network adapter and IDE disks so they boot without integration services.
 
 ### Proxmox host health check

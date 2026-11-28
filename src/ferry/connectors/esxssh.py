@@ -40,7 +40,9 @@ LEGACY_OPTS = [
     "-o", "LogLevel=ERROR",
 ]
 
-KNOWN_HOSTS = Path.home() / ".config" / "ferry" / "known_hosts"
+from ..paths import WINDOWS, known_hosts, popen_kwargs, ssh_binary
+
+KNOWN_HOSTS = known_hosts()
 
 # One round trip returns everything Ferry needs about every registered VM.
 INVENTORY_SCRIPT = r'''
@@ -222,6 +224,28 @@ def _spec_from(vmx_path, vmx, files, descs, vmsd, state) -> VMSpec:
     )
 
 
+def _write_askpass(folder: str) -> str:
+    """A tiny helper the ssh client runs to read the password from Ferry's environment.
+
+    The password itself is never written to disk; the helper only prints $FERRY_SSH_PW."""
+    import sys
+
+    if WINDOWS:
+        if getattr(sys, "frozen", False):
+            helper = os.path.join(os.path.dirname(sys.executable), "ferry-askpass.exe")
+            if os.path.exists(helper):
+                return helper  # small console helper shipped with the Windows build
+        path = os.path.join(folder, "askpass.cmd")
+        with open(path, "w") as fh:
+            fh.write(f'@"{sys.executable}" -c "import os,sys;sys.stdout.write(os.environ[\'FERRY_SSH_PW\']+chr(10))"\r\n')
+        return path
+    path = os.path.join(folder, "askpass.sh")
+    with open(path, "w") as fh:
+        fh.write('#!/bin/sh\nprintf "%s\\n" "$FERRY_SSH_PW"\n')
+    os.chmod(path, stat.S_IRWXU)
+    return path
+
+
 class ESXSSHConnector(Connector):
     platform = "esxssh"
 
@@ -229,10 +253,7 @@ class ESXSSHConnector(Connector):
         self.ep = ep
         self._pw = None if ep.ssh_key else ep.password()
         self._askpass_dir = tempfile.mkdtemp(prefix="ferry-")
-        self._askpass = os.path.join(self._askpass_dir, "askpass.sh")
-        with open(self._askpass, "w") as fh:
-            fh.write('#!/bin/sh\nprintf "%s\\n" "$FERRY_SSH_PW"\n')
-        os.chmod(self._askpass, stat.S_IRWXU)
+        self._askpass = _write_askpass(self._askpass_dir)
         KNOWN_HOSTS.parent.mkdir(parents=True, exist_ok=True)
         out = self.run("vmware -v 2>/dev/null || cat /etc/vmware-release 2>/dev/null || uname -r", timeout=40)
         self.version = out.strip().splitlines()[0] if out.strip() else "ESX (unknown version)"
@@ -241,7 +262,7 @@ class ESXSSHConnector(Connector):
     # ---- ssh plumbing --------------------------------------------------------------
     def _cmd(self, remote: str) -> list[str]:
         user = self.ep.user or "root"
-        args = ["ssh", *LEGACY_OPTS, "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(self.ep.port or self.ep.ssh_port or 22)]
+        args = [ssh_binary(), *LEGACY_OPTS, "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-p", str(self.ep.port or self.ep.ssh_port or 22)]
         if self.ep.ssh_key:
             args += ["-i", os.path.expanduser(self.ep.ssh_key), "-o", "BatchMode=yes"]
         else:
@@ -252,13 +273,14 @@ class ESXSSHConnector(Connector):
     def _env(self) -> dict:
         env = dict(os.environ)
         if self._pw is not None:
-            env.update(SSH_ASKPASS=self._askpass, SSH_ASKPASS_REQUIRE="force", FERRY_SSH_PW=self._pw,
-                       DISPLAY=env.get("DISPLAY", ":0"))
+            env.update(SSH_ASKPASS=self._askpass, SSH_ASKPASS_REQUIRE="force", FERRY_SSH_PW=self._pw, FERRY_ASKPASS="1")
+            if not WINDOWS:
+                env.setdefault("DISPLAY", ":0")
         return env
 
     def run(self, remote: str, timeout: float | None = 300, check: bool = True) -> str:
         p = subprocess.run(self._cmd(remote), env=self._env(), stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=timeout, start_new_session=True)
+                           timeout=timeout, **popen_kwargs())
         out, err = p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
         if check and p.returncode != 0:
             msg = err.strip() or out.strip()
@@ -277,7 +299,7 @@ class ESXSSHConnector(Connector):
             raise RuntimeError(f"{disk.label}: no readable extents")
         p = subprocess.Popen(self._cmd("cat " + " ".join(shlex.quote(e) for e in exts)), env=self._env(),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             bufsize=0, start_new_session=True)
+                             bufsize=0, **popen_kwargs())
         try:
             yield p.stdout
             code = p.wait(timeout=60)
@@ -337,8 +359,6 @@ class ESXSSHConnector(Connector):
         return out.split()[0]
 
     def close(self) -> None:
-        try:
-            os.remove(self._askpass)
-            os.rmdir(self._askpass_dir)
-        except OSError:
-            pass
+        import shutil
+
+        shutil.rmtree(self._askpass_dir, ignore_errors=True)

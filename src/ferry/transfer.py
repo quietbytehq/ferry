@@ -65,13 +65,15 @@ class SSHFileSink:
     """Write a stream into a file on a Linux host through the system ssh client (fast, C-speed)."""
 
     def __init__(self, host: str, user: str, path: str, key: str | None = None, port: int = 22):
-        args = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20",
+        from .paths import known_hosts, popen_kwargs, ssh_binary
+
+        args = [ssh_binary(), "-o", "BatchMode=yes", "-o", f"UserKnownHostsFile={known_hosts()}", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20",
                 "-o", "ServerAliveInterval=30", "-p", str(port)]
         if key:
             args += ["-i", os.path.expanduser(key)]
         remote = f"dd of={shlex.quote(path)} bs=4M iflag=fullblock conv=sparse status=none"
         self.p = subprocess.Popen(args + [f"{user}@{host}", remote], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+                                  stderr=subprocess.PIPE, bufsize=0, **popen_kwargs())
 
     def write(self, data: bytes) -> None:
         try:

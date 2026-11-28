@@ -95,6 +95,13 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    import os
+
+    if os.environ.get("FERRY_ASKPASS") == "1" and "FERRY_SSH_PW" in os.environ:
+        # launched by ssh as its password helper (Windows build): print and exit, no window
+        sys.stdout.write(os.environ["FERRY_SSH_PW"] + "\n")
+        sys.stdout.flush()
+        return
     QApplication.setApplicationName("Ferry")
     QApplication.setDesktopFileName("ferry")
     app = QApplication(sys.argv)
@@ -103,6 +110,14 @@ def main():
     app.setWindowIcon(QIcon(str(ICON_PATH)))
     w = MainWindow()
     w.show()
+    if os.environ.get("FERRY_SMOKE") == "1":  # used by CI: open the window, then quit
+        from PySide6.QtCore import QTimer
+
+        def _ok():
+            print(f"FERRY_SMOKE_OK {__version__} pages={w.pages.count()}", flush=True)
+            app.quit()
+
+        QTimer.singleShot(800, _ok)
     sys.exit(app.exec())
 
 

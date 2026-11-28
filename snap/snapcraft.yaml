@@ -1,0 +1,44 @@
+name: ferry-v2v
+title: Ferry
+summary: Migrate VMs between VMware, Proxmox VE and Hyper-V
+description: |
+  Ferry moves virtual machines from VMware ESX/ESXi (including old ESX 3.x
+  hosts) to Proxmox VE or Hyper-V. It checks space and resources on both
+  sides before anything is copied, verifies every disk afterwards with
+  SHA-256 and block comparisons, and rolls back automatically on failure.
+
+  Passwords are kept in your desktop keyring. After installing, allow that:
+    sudo snap connect ferry-v2v:password-manager-service
+version: '0.6.0'
+license: Apache-2.0
+icon: assets/ferry-256.png
+base: core24
+grade: stable
+confinement: strict
+
+apps:
+  ferry-v2v:
+    command: ferry/Ferry
+    desktop: ferry.desktop
+    extensions: [gnome]
+    plugs: [network, home, password-manager-service, desktop, desktop-legacy, wayland, x11, opengl]
+
+parts:
+  ferry:
+    plugin: dump
+    source: dist/Ferry
+    organize:
+      '*': ferry/
+    stage-packages:
+      - openssh-client
+      - libxcb-cursor0
+      - libxkbcommon-x11-0
+      - libxcb-icccm4
+      - libxcb-image0
+      - libxcb-keysyms1
+      - libxcb-render-util0
+      - libxcb-shape0
+      - libxcb-xinerama0
+  desktop:
+    plugin: dump
+    source: packaging/snap

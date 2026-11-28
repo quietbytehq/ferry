@@ -19,7 +19,9 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore
 
-DEFAULT_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ferry" / "endpoints.toml"
+from .paths import config_dir
+
+DEFAULT_PATH = config_dir() / "endpoints.toml"
 KEYRING_SERVICE = "ferry"
 VALID_TYPES = {"vmware", "esxssh", "proxmox", "hyperv"}
 TYPE_LABELS = {

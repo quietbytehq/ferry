@@ -55,14 +55,19 @@ class ConnectionDialog(QDialog):
         self.ssh_user = QLineEdit()
         self.ssh_user.setPlaceholderText("root")
         self.ssh_key = QLineEdit()
-        self.ssh_key.setPlaceholderText("~/.ssh/id_ed25519 (empty = use your SSH agent / default keys)")
+        self.ssh_key.setPlaceholderText("empty = Ferry's own key (Set up SSH key) or your default keys")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._pick_key)
+        self.setup_key = QPushButton("Set up SSH key")
+        self.setup_key.setToolTip("Create Ferry's own key and install it on this Proxmox host using the password above. "
+                                  "On a cluster this covers every node.")
+        self.setup_key.clicked.connect(self._setup_key)
         keyrow = QWidget()
         kl = QHBoxLayout(keyrow)
         kl.setContentsMargins(0, 0, 0, 0)
         kl.addWidget(self.ssh_key, 1)
         kl.addWidget(browse)
+        kl.addWidget(self.setup_key)
         # hyperv
         self.transport = QComboBox()
         self.transport.addItems(["ntlm", "kerberos", "credssp"])
@@ -115,6 +120,34 @@ class ConnectionDialog(QDialog):
         if path:
             self.ssh_key.setText(path)
 
+    def _setup_key(self):
+        from ..sshkeys import install_key
+
+        host = self.host.text().strip()
+        pw = self.password.text()
+        if not pw and self.original:
+            try:
+                pw = cfg.get_secret(self.original.name) or ""
+            except cfg.ConfigError:
+                pw = ""
+        if not host or not pw:
+            self.banner.show_msg("fail", "Enter the host and the root password first; Ferry uses them once to install its key.")
+            return
+        user = self.ssh_user.text().strip() or "root"
+        self.banner.show_msg("info", f"Installing Ferry's SSH key on {host}…")
+        self.setup_key.setEnabled(False)
+
+        def done(path):
+            self.setup_key.setEnabled(True)
+            self.ssh_key.setText(path)
+            self.banner.show_msg("ok", "SSH key installed and tested. On a Proxmox cluster it works for every node.")
+
+        def fail(e):
+            self.setup_key.setEnabled(True)
+            self.banner.show_msg("fail", f"Could not install the key: {e}")
+
+        workers.start(install_key, host, user, pw, 22, on_done=done, on_error=fail)
+
     def _show(self, key, visible):
         w = self.rows[key]
         w.setVisible(visible)
@@ -132,6 +165,7 @@ class ConnectionDialog(QDialog):
         self._show("ssh_user", t in ("proxmox", "vmware"))
         self._show("ssh_key", t in ("proxmox", "vmware", "esxssh"))
         self._show("transport", t == "hyperv")
+        self.setup_key.setVisible(t == "proxmox")
         if not self.original:
             self.user.setPlaceholderText({"vmware": "root or administrator@vsphere.local", "esxssh": "root",
                                           "proxmox": "root@pam", "hyperv": "HOSTNAME\\Administrator or DOMAIN\\admin"}[t])
@@ -142,7 +176,8 @@ class ConnectionDialog(QDialog):
                       "each host that holds VMs. Root SSH login must be allowed on the host: in /etc/ssh/sshd_config set "
                       "PermitRootLogin yes, then run: service sshd restart.",
             "proxmox": "Ferry uses the Proxmox API plus SSH as root to the nodes to copy, import and verify disks. "
-                       "Set up key login to every node you will migrate to: ssh-copy-id root@<node-ip>.",
+                       "Click 'Set up SSH key' once: Ferry creates its own key and installs it with the root password "
+                       "(on a cluster this covers every node).",
             "hyperv": "The host needs PowerShell remoting (Enable-PSRemoting -Force) and file sharing with admin shares (C$, D$). "
                       "Use a local administrator account.",
         }[t])
