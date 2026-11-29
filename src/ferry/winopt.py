@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 
 from .events import Events
-from .models import Firmware, OSFamily, VMSpec
+from .models import Firmware, VMSpec
 
 VIRTIO_ISO_URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 VIRTIO_ISO_NAME = "virtio-win.iso"
@@ -107,6 +107,7 @@ def prepare_virtio(dst, vmid: int, storage: str, prof: WinProfile, ev: Events) -
         upid = dst.download_iso(iso_store, VIRTIO_ISO_URL, VIRTIO_ISO_NAME)
         dst.wait_task(upid, timeout=3600, ev=ev)
         iso = f"{iso_store}:iso/{VIRTIO_ISO_NAME}"
+    check_iso(dst, iso, ev)
     cfg = dst.config(vmid)
     cd_slot = "ide2" if "ide2" not in cfg else "ide3"
     desc = cfg.get("description", "")
@@ -114,6 +115,34 @@ def prepare_virtio(dst, vmid: int, storage: str, prof: WinProfile, ev: Events) -
                             "scsihw": "virtio-scsi-single",
                             "description": (desc + f"\n{MARKER}={TEMP_SLOT};cd={cd_slot}").strip()})
     return iso
+
+
+def check_iso(dst, iso: str, ev: Events) -> str:
+    """Remember the ISO's SHA-256 the first time it is used and refuse it if it ever changes.
+
+    The drivers are installed as administrator inside Windows, so a swapped ISO must not slip through."""
+    import json
+    import shlex
+
+    from .paths import config_dir
+
+    path = dst.volume_path(iso)
+    digest = dst.ssh.run(f"sha256sum {shlex.quote(path)}", timeout=600).stdout.split()[0]
+    store = config_dir() / "trusted_isos.json"
+    try:
+        known = json.loads(store.read_text())
+    except (OSError, ValueError):
+        known = {}
+    key = f"{dst.ep.host}:{iso}"
+    if key in known and known[key] != digest:
+        raise RuntimeError(f"{iso} changed since it was first used (SHA-256 now {digest}, was {known[key]}). "
+                           "Delete it from the Proxmox ISO storage so Ferry downloads a fresh copy, or check where it came from.")
+    if key not in known:
+        known[key] = digest
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps(known, indent=2))
+        ev.log(f"virtio-win ISO SHA-256 {digest} (recorded; compare it with the one published on fedorapeople.org)", "ok")
+    return digest
 
 
 # --------------------------------------------------------------------------- phase 2: switch

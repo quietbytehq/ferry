@@ -30,6 +30,10 @@ class HyperVConnector(Connector):
         self.ep = ep
         self._pw = ep.password()
         scheme = "https" if (ep.port or 5985) == 5986 else "http"
+        if scheme == "https" and not ep.verify_ssl:
+            from ..trust import check_tls
+
+            check_tls(ep.host, ep.port)
         self.session = winrm.Session(
             f"{scheme}://{ep.host}:{ep.port or 5985}/wsman",
             auth=(ep.user, self._pw),
@@ -55,6 +59,47 @@ class HyperVConnector(Connector):
             raise RuntimeError(err.strip()[:800])
         return r.std_out.decode(errors="replace")
 
+    def ps_long(self, script: str, ev=None) -> str:
+        """Run a long PowerShell step (hashing, conversion) that the user can cancel."""
+        import base64
+
+        from winrm.exceptions import WinRMOperationTimeoutError
+
+        from ..events import Cancelled
+
+        full = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\n" + script
+        enc = base64.b64encode(full.encode("utf_16_le")).decode("ascii")
+        p = self.session.protocol
+        shell = p.open_shell()
+        cmd = None
+        try:
+            cmd = p.run_command(shell, "powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc])
+            out, err, code, done = b"", b"", 0, False
+            while not done:
+                if ev is not None and ev.is_cancelled():
+                    raise Cancelled("Cancelled by user")  # cleanup below ends the PowerShell process
+                try:
+                    o, e, code, done = p._raw_get_command_output(shell, cmd)
+                    out, err = out + o, err + e
+                except WinRMOperationTimeoutError:
+                    pass
+            if code != 0:
+                msg = err.decode(errors="replace")
+                if "<Objs" in msg:
+                    import re
+
+                    found = re.findall(r'<S S="Error">(.*?)</S>', msg)
+                    msg = " ".join(m.replace("_x000D__x000A_", " ") for m in found) or msg
+                raise RuntimeError(msg.strip()[:800])
+            return out.decode(errors="replace")
+        finally:
+            try:
+                if cmd:
+                    p.cleanup_command(shell, cmd)
+                p.close_shell(shell)
+            except Exception:  # noqa: BLE001
+                pass
+
     def ps_json(self, script: str):
         out = self.ps(f"{script} | ConvertTo-Json -Depth 6 -Compress").strip()
         if not out:
@@ -67,7 +112,15 @@ class HyperVConnector(Connector):
         import smbclient
 
         if not self._smb:
-            smbclient.register_session(self.ep.host, username=self.ep.user, password=self._pw, connection_timeout=30)
+            try:
+                # SMB 3 encryption: disk images (which can hold password databases) never cross the network readable
+                smbclient.register_session(self.ep.host, username=self.ep.user, password=self._pw, connection_timeout=30,
+                                           encrypt=not self.ep.allow_unencrypted_smb)
+            except Exception as e:  # noqa: BLE001
+                if not self.ep.allow_unencrypted_smb and "encrypt" in str(e).lower():
+                    raise RuntimeError(f"{self.ep.host} does not support SMB encryption (needs Windows Server 2012 or newer). "
+                                       "Tick 'Allow unencrypted SMB' on the connection only if the network is trusted.") from e
+                raise
             self._smb = True
         return smbclient
 
@@ -84,11 +137,17 @@ class HyperVConnector(Connector):
         self._smb_session().makedirs(self.unc(local_dir), exist_ok=True)
 
     def dir_has_files(self, local_dir: str) -> bool:
+        """True if the folder exists and has files. Missing = False; any other error (access denied...) is raised."""
         smb = self._smb_session()
         try:
             return bool(smb.listdir(self.unc(local_dir)))
-        except (FileNotFoundError, OSError):
+        except FileNotFoundError:
             return False
+        except OSError as e:
+            if getattr(e, "errno", None) == 2 or "STATUS_OBJECT_NAME_NOT_FOUND" in str(e) or \
+                    "STATUS_OBJECT_PATH_NOT_FOUND" in str(e):
+                return False
+            raise
 
     def open_write(self, local_path: str, mode: str = "wb"):
         return self._smb_session().open_file(self.unc(local_path), mode=mode, buffering=4 * 1024 * 1024)
@@ -194,15 +253,15 @@ $h = Get-VMHost
         base = default if default[:2].upper() == volume[:2].upper() else f"{volume[:2]}\\Hyper-V"
         return ntpath.join(base, name)
 
-    def file_hash(self, local_path: str) -> str:
-        return self.ps(f"(Get-FileHash -Algorithm SHA256 -LiteralPath {ps_str(local_path)}).Hash").strip().lower()
+    def file_hash(self, local_path: str, ev=None) -> str:
+        return self.ps_long(f"(Get-FileHash -Algorithm SHA256 -LiteralPath {ps_str(local_path)}).Hash", ev).strip().lower()
 
-    def convert_to_vhdx(self, vhd: str, vhdx: str) -> None:
-        self.ps(f"Convert-VHD -Path {ps_str(vhd)} -DestinationPath {ps_str(vhdx)} -VHDType Dynamic")
+    def convert_to_vhdx(self, vhd: str, vhdx: str, ev=None) -> None:
+        self.ps_long(f"Convert-VHD -Path {ps_str(vhd)} -DestinationPath {ps_str(vhdx)} -VHDType Dynamic", ev)
 
-    def vhdx_content_hash(self, vhdx: str, size: int) -> str:
+    def vhdx_content_hash(self, vhdx: str, size: int, ev=None) -> str:
         """SHA-256 of the virtual disk's content, read through a read-only mount."""
-        return self.ps(rf"""
+        return self.ps_long(rf"""
 $p = {ps_str(vhdx)}
 $disk = Mount-VHD -Path $p -ReadOnly -NoDriveLetter -Passthru | Get-Disk
 try {{
@@ -222,7 +281,7 @@ try {{
   if ($left -ne 0) {{ throw "short read: $left bytes left" }}
   -join ($sha.Hash | ForEach-Object {{ $_.ToString('x2') }})
 }} finally {{ Dismount-VHD -Path $p }}
-""").strip().lower()
+""", ev).strip().lower()
 
     def create_vm(self, name: str, root: str, gen: int, cpus: int, memory_mb: int, os_family: OSFamily) -> None:
         parent = ntpath.dirname(root)
@@ -241,6 +300,9 @@ try {{
         self.ps(script)
 
     def add_nic(self, name: str, switch: str, mac: str | None, legacy: bool) -> None:
+        from ..naming import valid_mac
+
+        mac = valid_mac(mac)
         mac_arg = f" -StaticMacAddress {ps_str(mac.replace(':', '').upper())}" if mac else ""
         self.ps(f"Add-VMNetworkAdapter -VMName {ps_str(name)} -SwitchName {ps_str(switch)}"
                 f"{' -IsLegacy $true' if legacy else ''}{mac_arg}")

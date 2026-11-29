@@ -302,6 +302,8 @@ class MigratePage(QWidget):
         self.boot_test.setChecked(True)
         self.rollback = QCheckBox("If anything fails, remove the half-built VM")
         self.rollback.setChecked(True)
+        self.keep_partial = QCheckBox("…but keep finished disks so a failed migration can be resumed")
+        self.keep_partial.setChecked(True)
         self.keep_staging = QCheckBox("Keep the temporary disk copies on the Proxmox node")
         self.used_size = QCheckBox("Check space against real usage instead of full disk size")
         self.margin = QSpinBox()
@@ -319,7 +321,7 @@ class MigratePage(QWidget):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         for cb in (self.keep_mac, self.shutdown, self.checksum, self.verify_conv, self.boot_test, self.rollback,
-                   self.keep_staging, self.used_size):
+                   self.keep_partial, self.keep_staging, self.used_size):
             rl.addWidget(cb)
         rl.addLayout(mrow)
         rl.addWidget(self.verify_note)
@@ -361,6 +363,13 @@ class MigratePage(QWidget):
         f.setRowVisible(self.disk_bus, is_px)
         f.setRowVisible(self.nic_model, is_px)
         f.setRowVisible(self.hv_nic, is_hv)
+        if is_hv:
+            uefi = bool(self.spec and self.spec.firmware.value == "uefi")
+            item = self.hv_nic.model().item(2)  # "Legacy"
+            if item is not None:
+                item.setEnabled(not uefi)
+            if uefi and self.hv_nic.currentIndex() == 2:
+                self.hv_nic.setCurrentIndex(0)
         f.setRowVisible(self.disk_fmt, is_px)
         is_win = bool(self.spec and self.spec.os_family == OSFamily.WINDOWS)
         self.win_card.setVisible(is_px and is_win)
@@ -452,6 +461,7 @@ class MigratePage(QWidget):
             verify_converted=self.verify_conv.isChecked(),
             boot_test=self.boot_test.isChecked(),
             rollback_on_fail=self.rollback.isChecked(),
+            keep_partial=self.keep_partial.isChecked(),
             disk_format=None if is_hv else self.disk_fmt.currentData(),
             win=None if (is_hv or not self.win_on.isChecked()) else WinProfile(
                 enabled=True, cpu_type=self.win_cpu.currentData(), onboot=self.win_onboot.isChecked(),
@@ -553,6 +563,11 @@ class MigratePage(QWidget):
                "The source VM must stay powered off during the copy. The source itself is not changed.")
         if QMessageBox.question(self, "Start migration", msg) != QMessageBox.Yes:
             return False
+        self._launch(self.endpoints[self.src_combo.currentData()], self.endpoints[dst], vm, self._options(),
+                     f"Starting migration of {vm} → {dst}")
+        return True
+
+    def _launch(self, src_ep, dst_ep, vm, opt, first_line):
         self.running = True
         self.log.clear()
         self.result_table.hide()
@@ -562,13 +577,37 @@ class MigratePage(QWidget):
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.show()
         self._speed = None
-        self._log(f"Starting migration of {vm} → {dst}", "info")
-        self.task = workers.start(job_migrate, self.endpoints[self.src_combo.currentData()], self.endpoints[dst], vm,
-                                  self._options(), on_done=self._migrate_done, on_error=self._migrate_error, with_events=True)
+        self._log(first_line, "info")
+        self.task = workers.start(job_migrate, src_ep, dst_ep, vm, opt,
+                                  on_done=self._migrate_done, on_error=self._migrate_error, with_events=True)
         s = self.task.signals
         s.log.connect(self._log)
         s.stage.connect(self._stage)
         s.progress.connect(self._progress)
+
+    def resume(self, report: dict) -> bool:
+        """Continue a failed migration from the disk that failed (History → Resume)."""
+        from ..migrate import options_from_dict
+
+        if self.running:
+            QMessageBox.information(self, "Busy", "A migration is already running.")
+            return False
+        src_ep, dst_ep = self.endpoints.get(report.get("source")), self.endpoints.get(report.get("dest_endpoint"))
+        if not src_ep or not dst_ep:
+            QMessageBox.warning(self, "Connection missing", "The source or destination connection of this migration "
+                                                            "no longer exists.")
+            return False
+        done = {str(d.get("index", i)): d for i, d in enumerate(report.get("disks", [])) if d.get("verified")}
+        msg = (f"Resume migrating '{report['vm']}' to {report['destination']}?\n\n{len(done)} finished disk(s) are kept; "
+               "Ferry continues with the rest, using the same options as before.")
+        if QMessageBox.question(self, "Resume migration", msg) != QMessageBox.Yes:
+            return False
+        opt = options_from_dict(report.get("options") or {})
+        opt.resume = {"vmid": report["vmid"], "done": done}
+        self.stack.setCurrentIndex(3)
+        self.steps.set(3)
+        self._launch(src_ep, dst_ep, report["vm"], opt, f"Resuming migration of {report['vm']} → {report['destination']}")
+        self._update_nav()
         return True
 
     def _log(self, msg, level="info"):

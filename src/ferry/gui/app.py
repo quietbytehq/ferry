@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QButtonGroup, QHBoxLayout, QLabel, QMainWindow, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
 from .. import __version__
@@ -36,6 +36,7 @@ class MainWindow(QMainWindow):
 
         self.connections.changed.connect(lambda: self.migrate.set_endpoints(self.connections.endpoints))
         self.migrate.finished.connect(self.history.reload)
+        self.history.resume_requested.connect(self._resume)
 
         # sidebar
         side = QWidget()
@@ -85,6 +86,13 @@ class MainWindow(QMainWindow):
         self.migrate.set_endpoints(self.connections.endpoints)
         # first run: start on Connections so the user can add hosts
         self.show_page(self.migrate if self.connections.endpoints else self.connections)
+
+    def _resume(self, report):
+        self.show_page(self.migrate)
+        if self.migrate.resume(report):
+            self.history.mark_resumed(report)
+        else:
+            self.show_page(self.history)
 
     def show_page(self, page):
         self.pages.setCurrentWidget(page)

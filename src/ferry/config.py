@@ -55,6 +55,9 @@ class Endpoint:
     ssh_port: int = 22
     staging_dir: str | None = None
     transport: str = "ntlm"
+    auth: str = "password"            # Proxmox: "password" or "token" (API token; secret kept in the keyring)
+    token_id: str | None = None       # Proxmox API token id, e.g. ferry@pve!migrate
+    allow_unencrypted_smb: bool = False  # Hyper-V: only for hosts older than Windows Server 2012
     extra: dict = field(default_factory=dict)
 
     def password(self) -> str:
@@ -78,13 +81,20 @@ KNOWN_KEYS = {f.name for f in fields(Endpoint) if f.name not in ("name", "extra"
 
 
 # ---- keyring -----------------------------------------------------------------
+def _keyring_hint() -> str:
+    if os.environ.get("SNAP_NAME") == "ferry-v2v" or os.environ.get("SNAP"):
+        return (" — the snap needs permission to use your keyring. Run once in a terminal: "
+                "sudo snap connect ferry-v2v:password-manager-service   then restart Ferry.")
+    return " — make sure a keyring service (GNOME Keyring or KWallet) is running and unlocked."
+
+
 def get_secret(name: str) -> str | None:
     try:
         import keyring
 
         return keyring.get_password(KEYRING_SERVICE, name)
     except Exception as e:  # noqa: BLE001
-        raise ConfigError(f"System keyring not available: {e}") from e
+        raise ConfigError(f"System keyring not available: {e}{_keyring_hint()}") from e
 
 
 def set_secret(name: str, value: str) -> None:
@@ -93,7 +103,7 @@ def set_secret(name: str, value: str) -> None:
 
         keyring.set_password(KEYRING_SERVICE, name, value)
     except Exception as e:  # noqa: BLE001
-        raise ConfigError(f"Could not save the password in the system keyring: {e}") from e
+        raise ConfigError(f"Could not save the password in the system keyring: {e}{_keyring_hint()}") from e
 
 
 def delete_secret(name: str) -> None:

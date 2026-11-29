@@ -23,9 +23,19 @@ class ProxmoxConnector(Connector):
 
     def __init__(self, ep: Endpoint):
         self.ep = ep
-        self.api = ProxmoxAPI(
-            ep.host, user=ep.user, password=ep.password(), port=ep.port or 8006, verify_ssl=ep.verify_ssl
-        )
+        if not ep.verify_ssl:
+            from ..trust import check_tls
+
+            check_tls(ep.host, ep.port or 8006)  # approved certificate only: the secret is never sent to an impostor
+        if ep.auth == "token":
+            if not ep.token_id or "!" not in ep.token_id:
+                raise ValueError("API token id must look like user@realm!tokenname")
+            tuser, _, tname = ep.token_id.partition("!")
+            self.api = ProxmoxAPI(ep.host, user=tuser, token_name=tname, token_value=ep.password(),
+                                  port=ep.port or 8006, verify_ssl=ep.verify_ssl)
+        else:
+            self.api = ProxmoxAPI(ep.host, user=ep.user, password=ep.password(), port=ep.port or 8006,
+                                  verify_ssl=ep.verify_ssl)
         self.version = self.api.version.get().get("version", "?")
         self._ssh: SSH | None = None
         self._ssh_host = ep.host
@@ -166,14 +176,17 @@ class ProxmoxConnector(Connector):
 
     def create_vm(self, vmid: int, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool,
                   extra: dict | None = None) -> None:
+        from ..naming import cpu_topology, proxmox_name, proxmox_ostype, valid_mac
+
+        sockets, cores = cpu_topology(spec.cpus, spec.cores_per_socket)
         params: dict = {
             "vmid": vmid,
-            "name": re.sub(r"[^A-Za-z0-9.-]", "-", spec.name)[:63],
+            "name": proxmox_name(spec.name),
             "memory": spec.memory_mb,
-            "cores": max(1, spec.cores_per_socket),
-            "sockets": max(1, spec.cpus // max(1, spec.cores_per_socket)),
+            "cores": cores,
+            "sockets": sockets,
             "cpu": "x86-64-v2-AES",
-            "ostype": "win10" if spec.os_family == OSFamily.WINDOWS else "l26",
+            "ostype": proxmox_ostype(spec),
             "scsihw": "virtio-scsi-single",
             "agent": "enabled=1",
             "description": f"Migrated by Ferry from {spec.platform} ({spec.guest_id})",
@@ -183,11 +196,27 @@ class ProxmoxConnector(Connector):
             params["machine"] = "q35"
             params["efidisk0"] = f"{storage}:1,efitype=4m,pre-enrolled-keys=0"
         for i, nic in enumerate(spec.nics):
-            mac = f"={nic.mac}" if keep_mac and nic.mac else ""
-            params[f"net{i}"] = f"{nic_model}{mac},bridge={bridge}"
+            mac = valid_mac(nic.mac) if keep_mac else None
+            params[f"net{i}"] = f"{nic_model}{'=' + mac if mac else ''},bridge={bridge}"
         params.update(extra or {})
         self.api.nodes(self.node).qemu.post(**params)
         self.wait_unlocked(vmid)
+
+    def create_vm_retry(self, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool,
+                        extra: dict | None = None, tries: int = 5) -> int:
+        """Create the VM on the next free ID, retrying if another migration took that ID first."""
+        last = None
+        for _ in range(tries):
+            vmid = self.next_vmid()
+            try:
+                self.create_vm(vmid, spec, storage, bridge, nic_model, keep_mac, extra)
+                return vmid
+            except Exception as e:  # noqa: BLE001
+                if "already exists" not in str(e):
+                    raise
+                last = e
+                time.sleep(1)
+        raise RuntimeError(f"Could not get a free VM ID: {last}")
 
     def wait_unlocked(self, vmid: int, timeout: int = 120) -> None:
         deadline = time.time() + timeout
@@ -201,10 +230,11 @@ class ProxmoxConnector(Connector):
         """qcow2 on file storages (NFS, dir, CIFS) so snapshots work; raw on block storages."""
         return "qcow2" if self.storage_type(storage) in ("dir", "nfs", "cifs", "glusterfs", "cephfs") else "raw"
 
-    def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw") -> str:
-        """Import a raw file into storage; returns the new volume id."""
+    def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw", ev=None) -> str:
+        """Import a raw file into storage; returns the new volume id. Cancel stops it."""
         q, st = shlex.quote(src_file), shlex.quote(storage)
-        res = self.ssh.run(f"qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || qm importdisk {vmid} {q} {st} --format {fmt}", timeout=None)
+        res = self.ssh.run_cancellable(f"qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || "
+                                       f"qm importdisk {vmid} {q} {st} --format {fmt}", ev)
         m = re.search(r"'unused\d+:([^']+)'", res.stdout) or re.search(r"as '([^']+)'", res.stdout)
         if not m:
             raise RuntimeError(f"Could not find imported volume in output:\n{res.stdout[-800:]}")

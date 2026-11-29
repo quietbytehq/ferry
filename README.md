@@ -82,6 +82,22 @@ Bump the version in `pyproject.toml`, `src/ferry/__init__.py` and `snap/snapcraf
 
 Part of the pre-flight checks, read-only. Ferry never changes your hosts. For the target node it reports VT-x/AMD-V (KVM), CPU governor, swappiness, ZFS ARC cap and pending updates, each with the exact command to fix it.
 
+### Security
+
+- **Trust on first use.** The first time Ferry meets a server it shows the certificate (or SSH host key) fingerprint and asks you to confirm it. Ferry remembers what you approve and refuses, with a warning, if it ever changes. No password is sent before that check. The Proxmox node's download from ESXi is pinned to the same certificate.
+- **Passwords** stay in the system keyring, never in files, reports or logs.
+- **Proxmox API tokens** are supported (recommended): create a token for a dedicated user in Datacenter → Permissions → API Tokens. The root password is then only typed once, to install Ferry's SSH key, and isn't saved.
+- **Ferry's SSH key** is encrypted with a random passphrase kept in the keyring, so the key file alone is useless. **Remove Ferry key** takes it off the host (on a cluster: every node).
+- **Hyper-V disk data is sent over encrypted SMB 3** (Windows Server 2012+). Only tick "Allow unencrypted SMB" for older hosts on a trusted network.
+- **Untrusted source data:** VM names become safe Proxmox/Windows names, and MAC addresses are accepted only in plain MAC format.
+- **Staged disk copies** on the Proxmox node are readable by root only and cleaned up after each disk.
+- **ESX 3.x trade-off:** these hosts only speak old SSH algorithms (SHA-1, CBC), so Ferry enables them for those connections only, and the password reaches the SSH helper through an environment variable. Prefer an SSH key on those hosts where possible.
+- **Releases** are built from actions pinned to exact commits, downloaded tools are checksum-verified, and every release has a `SHA256SUMS` file. Windows binaries aren't code-signed yet, so Windows SmartScreen will warn on first run.
+
+### Resume
+
+If a disk fails after others finished, Ferry keeps the finished disks (option on by default). Fix the cause, then click **Resume…** on the History page to continue from the failed disk with the same options. Cancel always removes the half-built VM.
+
 ### How copies are verified
 
 | Route | Checks |

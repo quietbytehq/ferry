@@ -13,6 +13,7 @@ from ..events import Events
 class Signals(QObject):
     done = Signal(object)
     error = Signal(str)
+    trust = Signal(object)                   # a TrustError: ask the user, then retry
     log = Signal(str, str)
     stage = Signal(str)
     progress = Signal(str, object, object)   # object: byte counts exceed 32-bit ints
@@ -49,9 +50,13 @@ class Task(QRunnable):
         self.events = QtEvents(self.signals) if with_events else None
 
     def run(self):
+        from ..trust import TrustError
+
         try:
             res = self.fn(*self.args, events=self.events) if self.events else self.fn(*self.args)
             self.signals.done.emit(res)
+        except TrustError as e:
+            self.signals.trust.emit(e)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.signals.error.emit(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
@@ -63,12 +68,71 @@ class Task(QRunnable):
             self.events.cancel_flag.set()
 
 
+def safe(cb):
+    """Wrap a callback so a result arriving after its window was closed is dropped quietly."""
+    if cb is None:
+        return None
+
+    def run(*a):
+        try:
+            cb(*a)
+        except RuntimeError as e:
+            if "already deleted" not in str(e):
+                raise
+
+    return run
+
+
+def ask_trust(err) -> bool:
+    """Show a host's fingerprint and ask whether to trust it. Saves the answer when yes."""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from ..trust import accept
+
+    what = "certificate" if err.kind == "tls" else "SSH host key"
+    where = ("Proxmox: Datacenter → node → System → Certificates (SHA-256 fingerprint)" if err.kind == "tls" else
+             "on the server run: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub  (or the _rsa_ key)")
+    box = QMessageBox(QApplication.activeWindow())
+    if err.changed:
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Server identity changed")
+        box.setText(f"<b>The {what} of {err.host}:{err.port} has changed.</b>")
+        box.setInformativeText(
+            f"Before: {err.old}\nNow:    {err.fingerprint}\n\nThis happens when a server is reinstalled or gets a new "
+            "certificate, but it can also mean someone is intercepting the connection. Only continue if you know why "
+            f"it changed. To check it, {where}.")
+        yes = box.addButton("Trust the new one", QMessageBox.AcceptRole)
+    else:
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("First connection")
+        box.setText(f"<b>First connection to {err.host}:{err.port}.</b> Is this the right server?")
+        box.setInformativeText(
+            f"{what.capitalize()} fingerprint:\n{err.fingerprint}\n\nFerry will remember it and warn you if it ever "
+            f"changes. To compare it, {where}.")
+        yes = box.addButton("Trust and continue", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.exec()
+    if box.clickedButton() is yes:
+        accept(err)
+        return True
+    return False
+
+
 def start(fn, *args, on_done=None, on_error=None, with_events=False) -> Task:
     t = Task(fn, *args, with_events=with_events)
     if on_done:
-        t.signals.done.connect(on_done)
-    if on_error:
-        t.signals.error.connect(on_error)
+        t.signals.done.connect(safe(on_done))
+    err_cb = safe(on_error) if on_error else None
+    if err_cb:
+        t.signals.error.connect(err_cb)
+
+    def on_trust(e):
+        if not with_events and ask_trust(e):
+            start(fn, *args, on_done=on_done, on_error=on_error)   # same job again, now trusted
+        elif err_cb:
+            err_cb(str(e) if with_events else f"Not trusted: {e}")
+
+    t.signals.trust.connect(on_trust)
     Task._alive.add(t)
     QThreadPool.globalInstance().start(t)
     return t

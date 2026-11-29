@@ -6,7 +6,6 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-import paramiko
 
 
 class RemoteError(Exception):
@@ -25,24 +24,63 @@ class Result:
 
 class SSH:
     def __init__(self, host: str, user: str, port: int = 22, key: str | None = None, password: str | None = None):
-        self.client = paramiko.SSHClient()
-        self.client.load_system_host_keys()
-        # Lab hypervisors are often not in known_hosts yet; warn rather than fail.
-        self.client.set_missing_host_key_policy(paramiko.WarningPolicy())
-        self.client.connect(
-            host,
-            port=port,
+        from .paths import ferry_key
+        from .trust import connect_ssh, paramiko_client
+
+        # Only host keys the user approved are accepted (trust on first use); new or changed keys raise TrustError.
+        self.client = paramiko_client(port)
+        passphrase = None
+        if key and Path(key).expanduser().resolve() == ferry_key().resolve():
+            from .sshkeys import key_passphrase
+
+            passphrase = key_passphrase()
+        connect_ssh(
+            self.client, host, port,
             username=user,
             key_filename=str(Path(key).expanduser()) if key else None,
+            passphrase=passphrase,
             password=password,
             look_for_keys=key is None,
             timeout=20,
         )
+        # keepalives make a dead link (node reboot, network drop) fail instead of hanging forever
+        self.client.get_transport().set_keepalive(30)
 
     def run(self, cmd: str, check: bool = True, timeout: float | None = None) -> Result:
         _, out, err = self.client.exec_command(cmd, timeout=timeout)
         code = out.channel.recv_exit_status()
         res = Result(code, out.read().decode(errors="replace"), err.read().decode(errors="replace"))
+        if check and code != 0:
+            raise RemoteError(cmd, code, res.stderr or res.stdout)
+        return res
+
+    def run_cancellable(self, cmd: str, ev=None, check: bool = True) -> Result:
+        """Run a long command; if the user presses Cancel, kill it on the host (its whole process group)."""
+        import time
+
+        from .events import Cancelled
+
+        chan = self.client.get_transport().open_session()
+        chan.exec_command(f"setsid bash -c {shlex.quote('echo $$; ' + cmd)}")
+        out, err, pid = b"", b"", None
+        while True:
+            while chan.recv_ready():
+                out += chan.recv(65536)
+            while chan.recv_stderr_ready():
+                err += chan.recv_stderr(65536)
+            if pid is None and b"\n" in out:
+                first, out = out.split(b"\n", 1)
+                pid = first.strip().decode() or None
+            if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
+                break
+            if ev is not None and ev.is_cancelled():
+                if pid and pid.isdigit():
+                    self.run(f"kill -TERM -- -{pid}", check=False)
+                chan.close()
+                raise Cancelled("Cancelled by user")
+            time.sleep(0.5)
+        code = chan.recv_exit_status()
+        res = Result(code, out.decode(errors="replace"), err.decode(errors="replace"))
         if check and code != 0:
             raise RemoteError(cmd, code, res.stderr or res.stdout)
         return res
@@ -55,18 +93,18 @@ class SSH:
         return chan
 
     def write_file(self, path: str, content: str, mode: int = 0o600) -> None:
-        sftp = self.client.open_sftp()
-        try:
-            with sftp.file(path, "w") as fh:
-                fh.write(content)
-            sftp.chmod(path, mode)
-        finally:
-            sftp.close()
+        """Write a small file that is private from the moment it exists (umask 077), via stdin."""
+        q = shlex.quote(path)
+        stdin, out, err = self.client.exec_command(f"umask 077; cat > {q} && chmod {mode:o} {q}")
+        stdin.write(content)
+        stdin.channel.shutdown_write()
+        if out.channel.recv_exit_status() != 0:
+            raise RemoteError(f"write {path}", 1, err.read().decode(errors="replace"))
 
     def free_bytes(self, path: str) -> int:
         """Free bytes on the filesystem holding `path` (creates the dir if missing)."""
         q = shlex.quote(path)
-        self.run(f"mkdir -p {q}")
+        self.run(f"mkdir -p -m 700 {q} && chmod 700 {q}")
         out = self.run(f"df -B1 --output=avail {q} | tail -n1").stdout.strip()
         return int(out)
 

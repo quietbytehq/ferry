@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
@@ -91,6 +91,8 @@ class VirtioDialog(QDialog):
 
 
 class HistoryPage(QWidget):
+    resume_requested = Signal(dict)
+
     def __init__(self):
         super().__init__()
         self.reports: list[dict] = []
@@ -103,9 +105,14 @@ class HistoryPage(QWidget):
         self.virtio_btn.setEnabled(False)
         self.virtio_btn.setToolTip("For Windows VMs migrated to Proxmox with VirtIO preparation, after the guest tools are installed")
         self.virtio_btn.clicked.connect(self._switch)
+        self.resume_btn = QPushButton("Resume…")
+        self.resume_btn.setEnabled(False)
+        self.resume_btn.setToolTip("Continue a failed migration from the disk that failed; finished disks are kept")
+        self.resume_btn.clicked.connect(self._resume)
         btns = QWidget()
         bl = QHBoxLayout(btns)
         bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.resume_btn)
         bl.addWidget(self.virtio_btn)
         bl.addWidget(folder)
         bl.addWidget(refresh)
@@ -175,8 +182,11 @@ class HistoryPage(QWidget):
         r = self.reports[self.list.item(rows[0].row(), 0).data(Qt.UserRole)]
         self._cur = r
         self.virtio_btn.setEnabled(r.get("result") == "success" and r.get("virtio") == "prepared")
+        self.resume_btn.setEnabled(bool(r.get("resumable")))
         self.detail_title.setText(f"{r.get('vm')}  →  {r.get('destination')}")
         bits = [f"Result: {r.get('result')}", f"Boot test: {r.get('boot')}", f"Finished: {r.get('finished', '').replace('T', ' ')}"]
+        if r.get("resumable"):
+            bits.append("Finished disks were kept: fix the cause above, then click 'Resume…' to continue from the failed disk")
         if r.get("virtio") == "prepared":
             bits.append("VirtIO: drivers attached. Install virtio-win-guest-tools.exe from the CD in Windows, then click 'Switch to VirtIO…'")
         elif r.get("virtio") == "switched":
@@ -247,3 +257,20 @@ class HistoryPage(QWidget):
             except OSError:
                 pass
             self.reload()
+
+
+    def _resume(self):
+        r = getattr(self, "_cur", None)
+        if r and r.get("resumable"):
+            self.resume_requested.emit(r)
+
+    def mark_resumed(self, r: dict) -> None:
+        """The original failed report is resumed once; the new run gets its own report."""
+        r["resumable"] = False
+        r["resumed"] = True
+        data = {k: v for k, v in r.items() if not k.startswith("_")}
+        try:
+            Path(r["_path"]).write_text(json.dumps(data, indent=2))
+        except (OSError, KeyError):
+            pass
+        self.reload()

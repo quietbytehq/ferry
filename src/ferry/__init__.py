@@ -1,3 +1,3 @@
 """Ferry: carry virtual machines between VMware, Proxmox VE and Hyper-V."""
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"

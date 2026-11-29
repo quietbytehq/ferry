@@ -41,7 +41,8 @@ def split_ds_path(path: str) -> tuple[str, str]:
 
 def flat_name(vmdk_rel: str) -> str:
     """Descriptor 'web01/web01.vmdk' -> extent 'web01/web01-flat.vmdk' (VMFS/NFS flat disks)."""
-    assert vmdk_rel.endswith(".vmdk")
+    if not vmdk_rel.endswith(".vmdk"):
+        raise ValueError(f"not a .vmdk path: {vmdk_rel}")
     return vmdk_rel[:-5] + "-flat.vmdk"
 
 
@@ -59,6 +60,12 @@ class VMwareConnector(Connector):
 
     def __init__(self, ep: Endpoint):
         self.ep = ep
+        self.spki = None
+        if not ep.verify_ssl or ep.legacy_tls:
+            from ..trust import check_tls
+
+            # old hosts can't be verified the normal way: pin the certificate the user approved
+            self.spki = check_tls(ep.host, ep.port or 443, legacy=ep.legacy_tls).get("spki")
         self.si = SmartConnect(
             host=ep.host,
             user=ep.user,

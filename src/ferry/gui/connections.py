@@ -24,7 +24,7 @@ class ConnectionDialog(QDialog):
     def __init__(self, parent, existing: dict[str, cfg.Endpoint], ep: cfg.Endpoint | None = None):
         super().__init__(parent)
         self.setWindowTitle("Edit connection" if ep else "Add connection")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(580)
         self.existing, self.original = existing, ep
         self._tested_ok = False
 
@@ -43,7 +43,16 @@ class ConnectionDialog(QDialog):
         self.password.setEchoMode(QLineEdit.Password)
         if ep:
             self.password.setPlaceholderText("leave empty to keep the saved password")
-        self.verify_ssl = QCheckBox("Verify the server's SSL certificate")
+        self.verify_ssl = QCheckBox("Certificate is signed by a trusted CA")
+        self.verify_ssl.setToolTip("Leave this off for self-signed certificates: Ferry then shows the fingerprint once "
+                                   "and warns you if it ever changes.")
+        self.auth = QComboBox()
+        self.auth.addItem("Password", "password")
+        self.auth.addItem("API token (recommended)", "token")
+        self.auth.currentIndexChanged.connect(self._type_changed)
+        self.token_id = QLineEdit()
+        self.token_id.setPlaceholderText("e.g. ferry@pve!migrate")
+        self.unenc_smb = QCheckBox("Allow unencrypted SMB (only for Windows Server 2008 R2 or older, on a trusted network)")
         # vmware
         self.legacy_tls = QCheckBox("Old ESXi (5.x / 6.0): allow old TLS versions")
         # proxmox
@@ -62,12 +71,23 @@ class ConnectionDialog(QDialog):
         self.setup_key.setToolTip("Create Ferry's own key and install it on this Proxmox host using the password above. "
                                   "On a cluster this covers every node.")
         self.setup_key.clicked.connect(self._setup_key)
+        self.remove_key = QPushButton("Remove Ferry key")
+        self.remove_key.setToolTip("Remove Ferry's key from this Proxmox host (on a cluster: from every node)")
+        self.remove_key.clicked.connect(self._remove_key)
         keyrow = QWidget()
-        kl = QHBoxLayout(keyrow)
-        kl.setContentsMargins(0, 0, 0, 0)
-        kl.addWidget(self.ssh_key, 1)
-        kl.addWidget(browse)
-        kl.addWidget(self.setup_key)
+        kv = QVBoxLayout(keyrow)
+        kv.setContentsMargins(0, 0, 0, 0)
+        kv.setSpacing(6)
+        top = QHBoxLayout()
+        top.addWidget(self.ssh_key, 1)
+        top.addWidget(browse)
+        kv.addLayout(top)
+        btns = QHBoxLayout()
+        btns.addWidget(self.setup_key)
+        btns.addWidget(self.remove_key)
+        btns.addStretch()
+        kv.addLayout(btns)
+        keyrow.setMinimumHeight(76)
         # hyperv
         self.transport = QComboBox()
         self.transport.addItems(["ntlm", "kerberos", "credssp"])
@@ -78,10 +98,11 @@ class ConnectionDialog(QDialog):
         self.rows = {}
         for key, label, w in [
             ("name", "Name", self.name), ("type", "Platform", self.type), ("host", "Host", self.host),
-            ("port", "Port", self.port), ("user", "Username", self.user), ("password", "Password", self.password),
+            ("port", "Port", self.port), ("auth", "Log in with", self.auth), ("user", "Username", self.user),
+            ("token_id", "Token ID", self.token_id), ("password", "Password", self.password),
             ("verify_ssl", "", self.verify_ssl), ("legacy_tls", "", self.legacy_tls), ("node", "Proxmox node", self.node),
             ("staging", "Staging folder", self.staging), ("ssh_user", "SSH user", self.ssh_user),
-            ("ssh_key", "SSH key", keyrow), ("transport", "Authentication", self.transport),
+            ("ssh_key", "SSH key", keyrow), ("transport", "Authentication", self.transport), ("unenc_smb", "", self.unenc_smb),
         ]:
             self.form.addRow(label, w)
             self.rows[key] = w
@@ -123,16 +144,25 @@ class ConnectionDialog(QDialog):
     def _setup_key(self):
         from ..sshkeys import install_key
 
+        from PySide6.QtWidgets import QInputDialog
+
         host = self.host.text().strip()
-        pw = self.password.text()
-        if not pw and self.original:
-            try:
-                pw = cfg.get_secret(self.original.name) or ""
-            except cfg.ConfigError:
-                pw = ""
-        if not host or not pw:
-            self.banner.show_msg("fail", "Enter the host and the root password first; Ferry uses them once to install its key.")
+        pw = ""
+        if self.auth.currentData() != "token":
+            pw = self.password.text()
+            if not pw and self.original:
+                try:
+                    pw = cfg.get_secret(self.original.name) or ""
+                except cfg.ConfigError:
+                    pw = ""
+        if not host:
+            self.banner.show_msg("fail", "Enter the host first.")
             return
+        if not pw:
+            pw, ok = QInputDialog.getText(self, "Root password", f"Root password for {host} (used once to install the key, "
+                                          "not saved):", QLineEdit.Password)
+            if not ok or not pw:
+                return
         user = self.ssh_user.text().strip() or "root"
         self.banner.show_msg("info", f"Installing Ferry's SSH key on {host}…")
         self.setup_key.setEnabled(False)
@@ -147,6 +177,19 @@ class ConnectionDialog(QDialog):
             self.banner.show_msg("fail", f"Could not install the key: {e}")
 
         workers.start(install_key, host, user, pw, 22, on_done=done, on_error=fail)
+
+    def _remove_key(self):
+        from ..sshkeys import remove_key
+
+        host = self.host.text().strip()
+        if not host:
+            return
+        user = self.ssh_user.text().strip() or "root"
+        self.banner.show_msg("info", f"Removing Ferry's key from {host}…")
+        workers.start(remove_key, host, user, 22,
+                      on_done=lambda _: (self.ssh_key.clear(),
+                                         self.banner.show_msg("ok", "Ferry's key removed from this host (and the cluster).")),
+                      on_error=lambda e: self.banner.show_msg("fail", f"Could not remove the key: {e}"))
 
     def _show(self, key, visible):
         w = self.rows[key]
@@ -165,7 +208,16 @@ class ConnectionDialog(QDialog):
         self._show("ssh_user", t in ("proxmox", "vmware"))
         self._show("ssh_key", t in ("proxmox", "vmware", "esxssh"))
         self._show("transport", t == "hyperv")
+        self._show("unenc_smb", t == "hyperv")
+        token = t == "proxmox" and self.auth.currentData() == "token"
+        self._show("auth", t == "proxmox")
+        self._show("token_id", token)
+        self._show("user", not token)
+        lbl = self.form.labelForField(self.password)
+        if lbl:
+            lbl.setText("Token secret" if token else "Password")
         self.setup_key.setVisible(t == "proxmox")
+        self.remove_key.setVisible(t == "proxmox")
         if not self.original:
             self.user.setPlaceholderText({"vmware": "root or administrator@vsphere.local", "esxssh": "root",
                                           "proxmox": "root@pam", "hyperv": "HOSTNAME\\Administrator or DOMAIN\\admin"}[t])
@@ -196,6 +248,9 @@ class ConnectionDialog(QDialog):
         self.ssh_user.setText(ep.ssh_user or "")
         self.ssh_key.setText(ep.ssh_key or "")
         self.transport.setCurrentText(ep.transport)
+        self.auth.setCurrentIndex(max(0, self.auth.findData(ep.auth)))
+        self.token_id.setText(ep.token_id or "")
+        self.unenc_smb.setChecked(ep.allow_unencrypted_smb)
 
     def _build(self) -> cfg.Endpoint:
         t = self.type.currentData()
@@ -216,6 +271,10 @@ class ConnectionDialog(QDialog):
             ssh_port=22,
             staging_dir=(self.staging.text().strip() or None) if t == "proxmox" else None,
             transport=self.transport.currentText(),
+            auth=self.auth.currentData() if t == "proxmox" else "password",
+            token_id=(self.token_id.text().strip() or None) if t == "proxmox" and self.auth.currentData() == "token" else None,
+            allow_unencrypted_smb=self.unenc_smb.isChecked() if t == "hyperv" else False,
+            extra=dict(base.extra) if base else {},
         )
 
     def _validate(self) -> str | None:
@@ -226,6 +285,12 @@ class ConnectionDialog(QDialog):
             return f"A connection named '{ep.name}' already exists."
         if not ep.host:
             return "Enter the host."
+        if ep.auth == "token":
+            if not ep.token_id or "!" not in ep.token_id:
+                return "Enter the API token ID as user@realm!tokenname."
+            if not ep.user:
+                ep.user = ep.token_id.split("!")[0]
+                self.user.setText(ep.user)
         if not ep.user:
             return "Enter the username."
         if not self.original and not self.password.text() and not (ep.type == "esxssh" and ep.ssh_key):

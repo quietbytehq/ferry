@@ -17,12 +17,10 @@ import os
 import posixpath
 import re
 import shlex
-import stat
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
 from ..config import Endpoint
 from ..models import Disk, Firmware, Nic, OSFamily, VMSpec
@@ -225,25 +223,9 @@ def _spec_from(vmx_path, vmx, files, descs, vmsd, state) -> VMSpec:
 
 
 def _write_askpass(folder: str) -> str:
-    """A tiny helper the ssh client runs to read the password from Ferry's environment.
+    from ..sshhelper import write_askpass
 
-    The password itself is never written to disk; the helper only prints $FERRY_SSH_PW."""
-    import sys
-
-    if WINDOWS:
-        if getattr(sys, "frozen", False):
-            helper = os.path.join(os.path.dirname(sys.executable), "ferry-askpass.exe")
-            if os.path.exists(helper):
-                return helper  # small console helper shipped with the Windows build
-        path = os.path.join(folder, "askpass.cmd")
-        with open(path, "w") as fh:
-            fh.write(f'@"{sys.executable}" -c "import os,sys;sys.stdout.write(os.environ[\'FERRY_SSH_PW\']+chr(10))"\r\n')
-        return path
-    path = os.path.join(folder, "askpass.sh")
-    with open(path, "w") as fh:
-        fh.write('#!/bin/sh\nprintf "%s\\n" "$FERRY_SSH_PW"\n')
-    os.chmod(path, stat.S_IRWXU)
-    return path
+    return write_askpass(folder)
 
 
 class ESXSSHConnector(Connector):
@@ -312,14 +294,21 @@ class ESXSSHConnector(Connector):
 
     # ---- inventory -------------------------------------------------------------------
     def list_vms(self) -> list[VMSpec]:
-        vms = parse_inventory(self.run(INVENTORY_SCRIPT, timeout=300))
+        text = self.run(INVENTORY_SCRIPT, timeout=300)
+        vms = parse_inventory(text)
         self._cache = {v.name: v for v in vms}
+        self._paths = {}
+        for block, vm in zip(text.split("@@VM ")[1:], vms, strict=True):
+            self._paths[vm.name] = block.split("\n", 1)[0].strip()
+        self._cached_at = time.time()
         return vms
 
-    def get_vm(self, name: str) -> VMSpec:
-        for vm in self.list_vms():
-            if vm.name == name:
-                return vm
+    def get_vm(self, name: str, max_age: float = 0) -> VMSpec:
+        """Fresh by default (power state matters); pass max_age to reuse a recent inventory read."""
+        if not (max_age and self._cache and time.time() - getattr(self, "_cached_at", 0) < max_age):
+            self.list_vms()
+        if name in self._cache:
+            return self._cache[name]
         raise LookupError(f"VM '{name}' not found on {self.ep.name}")
 
     def storage(self) -> list[StoragePool]:
@@ -334,6 +323,8 @@ class ESXSSHConnector(Connector):
         return pools
 
     def _vmx_path(self, name: str) -> str:
+        if name in getattr(self, "_paths", {}):
+            return self._paths[name]
         out = self.run(INVENTORY_SCRIPT, timeout=300)
         for block in out.split("@@VM ")[1:]:
             path = block.split("\n", 1)[0].strip()
