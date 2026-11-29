@@ -3,7 +3,8 @@ name: Build and release
 # Tests on every push. On a version tag (v1.2.3) it builds:
 #   Linux:   AppImage + .deb   (and the snap, published to the Snap Store edge channel)
 #   Windows: installer (.exe) + portable .zip
-# and attaches them to a GitHub release.
+# and attaches them, with a SHA256SUMS file, to a GitHub release.
+# Third-party actions are pinned to exact commits; downloaded tools are checksum-verified.
 on:
   push:
     branches: [main]
@@ -12,17 +13,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+  APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.12" }
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - run: QT_QPA_PLATFORM=offscreen pytest -q
       - name: Version matches tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -36,8 +41,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.12" }
       - name: System libraries for Qt
         run: sudo apt-get update && sudo apt-get install -y libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libdbus-1-3
@@ -50,34 +55,35 @@ jobs:
       - run: bash packaging/linux/build-deb.sh "$VERSION"
       - name: AppImage
         run: |
-          curl -sSfL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -sSfL -o /tmp/appimagetool "$APPIMAGETOOL_URL"
+          echo "$APPIMAGETOOL_SHA256  /tmp/appimagetool" | sha256sum -c -
           chmod +x /tmp/appimagetool
           mkdir -p /tmp/bin && printf '#!/bin/sh\nexec /tmp/appimagetool --appimage-extract-and-run "$@"\n' > /tmp/bin/appimagetool && chmod +x /tmp/bin/appimagetool
           PATH=/tmp/bin:$PATH bash packaging/linux/build-appimage.sh "$VERSION"
       - name: Bundle for the snap job
         run: tar -C dist -czf ferry-linux-bundle.tar.gz Ferry
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-packages
           path: |
             dist/*.deb
             dist/*.AppImage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: linux-bundle, path: ferry-linux-bundle.tar.gz }
 
   snap:
     needs: linux
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: linux-bundle }
       - run: mkdir -p dist && tar -C dist -xzf ferry-linux-bundle.tar.gz
-      - uses: snapcore/action-build@v1
+      - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1
         id: build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: snap, path: "${{ steps.build.outputs.snap }}" }
-      - uses: snapcore/action-publish@v1
+      - uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
@@ -90,8 +96,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with: { python-version: "3.12" }
       - run: pip install . pyinstaller
       - run: pyinstaller --noconfirm packaging/ferry.spec
@@ -115,9 +121,9 @@ jobs:
       - name: Installer
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
+          choco install innosetup -y --no-progress   # Chocolatey verifies the package checksum
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" packaging\windows\ferry.iss
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-packages
           path: |
@@ -128,10 +134,14 @@ jobs:
     needs: [linux, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { path: out, pattern: "*-packages", merge-multiple: true }
-      - uses: softprops/action-gh-release@v2
+      - name: Checksums
+        run: cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: out/*
           generate_release_notes: true
