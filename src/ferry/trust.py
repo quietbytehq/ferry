@@ -61,14 +61,29 @@ def _save(data: dict) -> None:
         pass
 
 
+def tune_ciphers(ctx: ssl.SSLContext, legacy: bool) -> None:
+    """Cipher policy for connections to hypervisors.
+
+    Python's built-in list offers only ECDHE/DHE suites. vCenter/ESXi 5.5 and 6.0 accept
+    TLS 1.2 only with RSA key exchange (e.g. AES256-GCM-SHA384), so the handshake is
+    dropped with UNEXPECTED_EOF. OpenSSL's own DEFAULT list includes those suites while
+    keeping TLS 1.2 as the minimum. Legacy mode also allows TLS 1.0/1.1, weak keys and
+    servers without secure renegotiation (ESX/ESXi 3.x-5.x)."""
+    if legacy:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        ctx.set_ciphers("ALL:!aNULL:!eNULL:@SECLEVEL=0")
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    else:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers("DEFAULT:!aNULL:!eNULL")
+
+
 def fetch_cert(host: str, port: int, legacy: bool = False, timeout: float = 10) -> bytes:
     """The server's certificate (DER), fetched without verification so it can be shown and pinned."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    if legacy:
-        ctx.minimum_version = ssl.TLSVersion.TLSv1
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    tune_ciphers(ctx, legacy)
     with socket.create_connection((host, port), timeout=timeout) as raw, ctx.wrap_socket(raw, server_hostname=host) as s:
         der = s.getpeercert(binary_form=True)
     if not der:

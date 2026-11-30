@@ -242,3 +242,19 @@ def test_keyring_hint_in_snap(monkeypatch):
 
     monkeypatch.setenv("SNAP", "/snap/ferry-v2v/x1")
     assert "snap connect ferry-v2v:password-manager-service" in _keyring_hint()
+
+
+def test_old_windows_gets_ide_and_e1000():
+    from ferry.migrate import Options
+    from ferry.models import Disk, Firmware, OSFamily, VMSpec
+
+    def spec(gid, n=1):
+        disks = [Disk(label=f"d{i}", capacity_bytes=1 << 30, used_bytes=None, source_path=f"[ds] v/v{i}.vmdk") for i in range(n)]
+        return VMSpec("v", "vmware", 1, 1, 1024, Firmware.BIOS, OSFamily.WINDOWS, gid, "poweredOff", False, disks)
+
+    o = Options(storage="s", bridge="vmbr0")
+    assert (o.bus_for(spec("winNetStandardGuest")), o.nic_for(spec("winNetStandardGuest"))) == ("ide", "e1000")
+    assert o.bus_for(spec("winXPProGuest", 5)) == "sata"
+    assert (o.bus_for(spec("windows2019srv_64Guest")), o.nic_for(spec("windows2019srv_64Guest"))) == ("sata", "e1000e")
+    o.disk_bus, o.nic_model = "scsi", "virtio"
+    assert (o.bus_for(spec("winNetStandardGuest")), o.nic_for(spec("winNetStandardGuest"))) == ("scsi", "virtio")

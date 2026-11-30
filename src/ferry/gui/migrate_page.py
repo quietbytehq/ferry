@@ -225,11 +225,11 @@ class MigratePage(QWidget):
         self.bridge_combo.setEditable(True)
         self.new_name = QLineEdit()
         self.disk_bus = QComboBox()
-        self.disk_bus.addItem("Automatic (SATA for Windows, SCSI for Linux)", None)
+        self.disk_bus.addItem("Automatic (SATA for Windows, SCSI for Linux, IDE for old OSes)", None)
         for b in ("scsi", "sata", "ide"):
             self.disk_bus.addItem(b.upper(), b)
         self.nic_model = QComboBox()
-        self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux)", None)
+        self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux, e1000 for old OSes)", None)
         for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
             self.nic_model.addItem(n, n)
         self.disk_fmt = QComboBox()

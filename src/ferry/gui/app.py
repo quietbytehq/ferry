@@ -13,7 +13,7 @@ from .. import __version__
 from .connections import ConnectionsPage
 from .history import HistoryPage
 from .migrate_page import MigratePage
-from .style import QSS
+from .style import QSS, force_light
 
 ICON_PATH = Path(__file__).with_name("ferry.svg")
 
@@ -114,6 +114,7 @@ def main():
     QApplication.setDesktopFileName("ferry")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    force_light(app)
     app.setStyleSheet(QSS)
     app.setWindowIcon(QIcon(str(ICON_PATH)))
     splash = None

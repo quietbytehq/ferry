@@ -15,19 +15,20 @@ from pyVim.connect import Disconnect, SmartConnect
 from pyVmomi import vim
 
 from ..config import Endpoint
+from ..trust import tune_ciphers
 from ..models import Disk, Firmware, Nic, OSFamily, VMSpec
 from .base import Connector, StoragePool
 
 
 def ssl_context(verify: bool, legacy: bool) -> ssl.SSLContext:
     if verify and not legacy:
-        return ssl.create_default_context()
+        ctx = ssl.create_default_context()
+        tune_ciphers(ctx, False)
+        return ctx
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    if legacy:
-        ctx.minimum_version = ssl.TLSVersion.TLSv1
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    tune_ciphers(ctx, legacy)
     return ctx
 
 

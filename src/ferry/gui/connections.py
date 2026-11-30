@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QLayout, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .. import config as cfg
@@ -87,7 +87,7 @@ class ConnectionDialog(QDialog):
         btns.addWidget(self.remove_key)
         btns.addStretch()
         kv.addLayout(btns)
-        keyrow.setMinimumHeight(76)
+        keyrow.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)  # never squeezed into the hint below
         # hyperv
         self.transport = QComboBox()
         self.transport.addItems(["ntlm", "kerberos", "credssp"])
@@ -123,6 +123,7 @@ class ConnectionDialog(QDialog):
         bottom.addWidget(buttons)
 
         lay = QVBoxLayout(self)
+        lay.setSizeConstraint(QLayout.SetMinimumSize)  # the dialog can't shrink below its contents
         lay.setContentsMargins(22, 20, 22, 18)
         lay.addLayout(self.form)
         lay.addWidget(self.hint)

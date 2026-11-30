@@ -68,10 +68,20 @@ class Options:
         return spec.os_family == OSFamily.WINDOWS and self.win is not None and self.win.enabled
 
     def bus_for(self, spec: VMSpec) -> str:
-        return self.disk_bus or ("sata" if spec.os_family == OSFamily.WINDOWS else "scsi")
+        if self.disk_bus:
+            return self.disk_bus
+        if OLD_GUEST.search(spec.guest_id or ""):
+            # XP/2003 and older have no AHCI driver (STOP 0x7B on SATA); Vista/2008 only boot from SATA
+            # if AHCI was enabled before. IDE always works (4 slots, none used by a CD drive here).
+            return "ide" if len(spec.disks) <= 4 else "sata"
+        return "sata" if spec.os_family == OSFamily.WINDOWS else "scsi"
 
     def nic_for(self, spec: VMSpec) -> str:
-        return self.nic_model or ("e1000e" if spec.os_family == OSFamily.WINDOWS else "virtio")
+        if self.nic_model:
+            return self.nic_model
+        if OLD_GUEST.search(spec.guest_id or ""):
+            return "e1000"  # Intel PRO/1000 MT: inbox driver on Windows 2000/XP/2003 and old Linux
+        return "e1000e" if spec.os_family == OSFamily.WINDOWS else "virtio"
 
 
 def options_to_dict(opt: "Options") -> dict:
@@ -145,8 +155,12 @@ def _now() -> str:
 
 def _safe(check_name: str, fn, hint: str = ""):
     """Run a probe; turn an exception into a failed check instead of a crash."""
+    from .trust import TrustError
+
     try:
         return fn(), None
+    except TrustError:
+        raise  # unknown/changed host key or certificate: the GUI asks the user, then re-runs the checks
     except Exception as e:  # noqa: BLE001
         return None, Check(check_name, FAIL, f"{e}{(' — ' + hint) if hint else ''}"[:400])
 
@@ -290,8 +304,14 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
                  + (", MACs kept" if opt.keep_mac else ", new MACs")))
     if spec.os_family == OSFamily.WINDOWS and (bus == "scsi" or nic == "virtio"):
         pf.add(Check("Windows drivers", WARN, "VirtIO selected: the guest needs VirtIO drivers installed first or it won't boot / have network"))
+    if bus == "ide" and len(spec.disks) > 4:
+        pf.add(Check("Disk slots", FAIL, f"{len(spec.disks)} disks but IDE has only 4 slots: choose SATA"))
     if OLD_GUEST.search(spec.guest_id or ""):
-        pf.add(Check("Old guest OS", WARN, f"{spec.guest_id}: use IDE/SATA disks and e1000 network for best compatibility"))
+        safe = bus == "ide" and nic == "e1000"
+        pf.add(Check("Old guest OS", OK if safe else WARN,
+                     f"{spec.guest_id}: IDE disks and e1000 network (drivers built into the guest)" if safe else
+                     f"{spec.guest_id}: this old OS may not boot on {bus.upper()} or have a {nic} driver; "
+                     "IDE disks and e1000 network are the safe choice"))
     if opt.win_on(spec):
         _plan_windows(dst, spec, opt, pf)
 

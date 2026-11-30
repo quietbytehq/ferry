@@ -13,7 +13,11 @@ RED = "#D64545"
 
 QSS = f"""
 * {{ font-size: 10.5pt; color: {TEXT}; }}
-QMainWindow, #content {{ background: {BG}; }}
+QMainWindow, QDialog, QMessageBox, #content {{ background: {BG}; }}
+QLabel, QCheckBox, QRadioButton, QGroupBox {{ color: {TEXT}; background: transparent; }}
+QToolTip {{ background: white; color: {TEXT}; border: 1px solid {BORDER}; }}
+QMenu {{ background: white; color: {TEXT}; border: 1px solid {BORDER}; }}
+QMenu::item:selected {{ background: {TEAL}; color: white; }}
 
 #sidebar {{ background: {NAVY}; }}
 #sidebar QLabel {{ color: white; }}
@@ -51,7 +55,7 @@ QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {{
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {TEAL}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QSpinBox {{ padding-right: 22px; }}
-QComboBox QAbstractItemView {{ selection-background-color: {TEAL}; selection-color: white; }}
+QComboBox QAbstractItemView {{ background: white; color: {TEXT}; border: 1px solid {BORDER}; selection-background-color: {TEAL}; selection-color: white; outline: 0; }}
 
 QTableWidget {{
     background: white; border: 1px solid {BORDER}; border-radius: 10px; gridline-color: transparent;
@@ -78,3 +82,32 @@ QCheckBox {{ spacing: 8px; }}
 #banner_fail {{ background: #FCEBEB; border: 1px solid #F1C6C6; border-radius: 10px; color: {RED}; padding: 10px 14px; font-weight: 600; }}
 #banner_info {{ background: #E8F4F8; border: 1px solid #C7E3EC; border-radius: 10px; color: {NAVY}; padding: 10px 14px; }}
 """
+
+
+def light_palette():
+    """Ferry is designed light-only. Qt 6.5+ follows the desktop's dark mode, which would
+    leave our navy text on dark dialogs, so pin a light palette and colour scheme."""
+    from PySide6.QtGui import QColor, QPalette
+
+    pal = QPalette()
+    for role, col in (
+        (QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, "#FFFFFF"),
+        (QPalette.AlternateBase, "#F7F9FB"), (QPalette.Text, TEXT), (QPalette.Button, "#FFFFFF"),
+        (QPalette.ButtonText, TEXT), (QPalette.ToolTipBase, "#FFFFFF"), (QPalette.ToolTipText, TEXT),
+        (QPalette.PlaceholderText, "#97A3AF"), (QPalette.Highlight, TEAL),
+        (QPalette.HighlightedText, "#FFFFFF"), (QPalette.Link, TEAL), (QPalette.BrightText, "#FFFFFF"),
+    ):
+        pal.setColor(role, QColor(col))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        pal.setColor(QPalette.Disabled, role, QColor("#A9B4BF"))
+    return pal
+
+
+def force_light(app) -> None:
+    try:
+        from PySide6.QtCore import Qt
+
+        app.styleHints().setColorScheme(Qt.ColorScheme.Light)  # Qt 6.8+
+    except Exception:
+        pass
+    app.setPalette(light_palette())
