@@ -258,3 +258,27 @@ def test_old_windows_gets_ide_and_e1000():
     assert (o.bus_for(spec("windows2019srv_64Guest")), o.nic_for(spec("windows2019srv_64Guest"))) == ("sata", "e1000e")
     o.disk_bus, o.nic_model = "scsi", "virtio"
     assert (o.bus_for(spec("winNetStandardGuest")), o.nic_for(spec("winNetStandardGuest"))) == ("scsi", "virtio")
+
+
+def test_hash_of_rejects_empty_output():
+    import pytest
+
+    from ferry.migrate import _hash_of
+    from ferry.sshrun import Result
+
+    good = "e" * 64
+    assert _hash_of(Result(0, f"{good}  /x\n", ""), "d") == good
+    with pytest.raises(RuntimeError, match="no checksum"):
+        _hash_of(Result(0, "", ""), "d")
+    with pytest.raises(RuntimeError, match="no checksum"):
+        _hash_of(Result(1, "", "sha256sum: /x: No such file"), "d")
+
+
+def test_parse_import_output_all_proxmox_versions():
+    from ferry.connectors.proxmox import parse_import_output
+
+    pve9 = "transferred 40.0 GiB of 40.0 GiB (100.00%)\nunused0: successfully imported disk 'NAS2:128/vm-128-disk-0.qcow2'\n"
+    pve8 = "transferred 1.0 GiB of 1.0 GiB (100.00%)\nSuccessfully imported disk as 'unused0:local-lvm:vm-101-disk-0'\n"
+    assert parse_import_output(pve9) == "NAS2:128/vm-128-disk-0.qcow2"
+    assert parse_import_output(pve8) == "local-lvm:vm-101-disk-0"
+    assert parse_import_output("transferred 1.0 GiB\n") is None

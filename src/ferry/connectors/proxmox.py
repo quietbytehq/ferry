@@ -18,6 +18,10 @@ from ..sshrun import SSH
 from .base import Connector, StoragePool
 
 
+# proxmoxer's default is 5 s: too short when a node is busy or a storage (NFS, PBS) is slow to answer
+API_TIMEOUT = 60
+
+
 class ProxmoxConnector(Connector):
     platform = "proxmox"
 
@@ -32,10 +36,10 @@ class ProxmoxConnector(Connector):
                 raise ValueError("API token id must look like user@realm!tokenname")
             tuser, _, tname = ep.token_id.partition("!")
             self.api = ProxmoxAPI(ep.host, user=tuser, token_name=tname, token_value=ep.password(),
-                                  port=ep.port or 8006, verify_ssl=ep.verify_ssl)
+                                  port=ep.port or 8006, verify_ssl=ep.verify_ssl, timeout=API_TIMEOUT)
         else:
             self.api = ProxmoxAPI(ep.host, user=ep.user, password=ep.password(), port=ep.port or 8006,
-                                  verify_ssl=ep.verify_ssl)
+                                  verify_ssl=ep.verify_ssl, timeout=API_TIMEOUT)
         self.version = self.api.version.get().get("version", "?")
         self._ssh: SSH | None = None
         self._ssh_host = ep.host
@@ -233,12 +237,22 @@ class ProxmoxConnector(Connector):
     def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw", ev=None) -> str:
         """Import a raw file into storage; returns the new volume id. Cancel stops it."""
         q, st = shlex.quote(src_file), shlex.quote(storage)
+        before = self._unused(vmid)
         res = self.ssh.run_cancellable(f"qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || "
                                        f"qm importdisk {vmid} {q} {st} --format {fmt}", ev)
-        m = re.search(r"'unused\d+:([^']+)'", res.stdout) or re.search(r"as '([^']+)'", res.stdout)
-        if not m:
-            raise RuntimeError(f"Could not find imported volume in output:\n{res.stdout[-800:]}")
-        return m.group(1)
+        vol = parse_import_output(res.stdout)
+        if vol:
+            return vol
+        # the message wording differs between Proxmox versions: ask the VM config instead
+        new = [v for k, v in self._unused(vmid).items() if before.get(k) != v]
+        if len(new) == 1:
+            return new[0]
+        tail = [ln for ln in res.stdout.splitlines() if ln.strip() and not ln.startswith("transferred ")][-6:]
+        raise RuntimeError("Could not find the imported volume. Last output of qm disk import: " + " | ".join(tail)[:400])
+
+    def _unused(self, vmid: int) -> dict:
+        cfg = self.api.nodes(self.node).qemu(vmid).config.get()
+        return {k: str(v).split(",")[0] for k, v in cfg.items() if re.fullmatch(r"unused\d+", k)}
 
     def attach_disk(self, vmid: int, slot: str, volid: str) -> None:
         self.api.nodes(self.node).qemu(vmid).config.put(**{slot: volid})
@@ -329,3 +343,16 @@ class ProxmoxConnector(Connector):
     def close(self) -> None:
         if self._ssh:
             self._ssh.close()
+
+
+def parse_import_output(out: str) -> str | None:
+    """Volume id from `qm disk import` output, for every known wording:
+    PVE 7/8: "Successfully imported disk as 'unused0:NAS2:128/vm-128-disk-0.qcow2'"
+    PVE 9:   "unused0: successfully imported disk 'NAS2:128/vm-128-disk-0.qcow2'"
+    """
+    for pat in (r"imported disk (?:as )?'(?:unused\d+:)?([^':]+:[^']+)'", r"'unused\d+:([^']+)'"):
+        m = re.findall(pat, out, re.I)
+        if m:
+            return m[-1]
+    return None
+

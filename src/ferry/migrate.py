@@ -165,6 +165,14 @@ def _safe(check_name: str, fn, hint: str = ""):
         return None, Check(check_name, FAIL, f"{e}{(' — ' + hint) if hint else ''}"[:400])
 
 
+def _hash_of(res, what: str) -> str:
+    """First word of a sha256sum/md5sum output; a clear error instead of an IndexError if it is empty."""
+    words = (res.stdout or "").split()
+    if not words or not re.fullmatch(r"[0-9a-fA-F]{32,128}", words[0]):
+        raise RuntimeError(f"{what}: no checksum returned ({(res.stderr or res.stdout or 'empty output').strip()[:200]})")
+    return words[0].lower()
+
+
 def _remaining(spec: VMSpec, opt: Options) -> VMSpec:
     """For a resumed run: the same VM with only the disks still to copy (for the space checks)."""
     from dataclasses import replace
@@ -616,6 +624,8 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
             q = shlex.quote(staged + ".sha256")
             words = dst.ssh.run(f"cat {q} 2>/dev/null; rm -f {q}", check=False).stdout.split()
             dr.sha256 = words[0] if words else ""
+            if not dr.sha256:
+                raise RuntimeError(f"{disk.label}: the node did not record a SHA-256 of the download")
         else:
             dr.sha256 = _relay_to_node(src, dst, disk, staged, disk.label, ev)
         ev.log(f"{disk.label}: copy finished")
@@ -627,7 +637,7 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
 
         if dr.sha256:
             ev.stage(f"Verifying {n}: SHA-256 of the copy on the node")
-            got = dst.ssh.run_cancellable(f"sha256sum {shlex.quote(staged)}", ev).stdout.split()[0]
+            got = _hash_of(dst.ssh.run_cancellable(f"sha256sum {shlex.quote(staged)}", ev), f"SHA-256 of {disk.label} on the node")
             dr.checksum_match = got == dr.sha256
             if not dr.checksum_match:
                 raise RuntimeError(f"{disk.label}: SHA-256 mismatch (received {dr.sha256[:16]}…, stored {got[:16]}…)")
@@ -636,7 +646,7 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
             ev.stage(f"Checksumming {n} on the ESXi host")
             tool, src_hash = _source_checksum_vmware(src, disk)
             got = dr.sha256 if tool == "sha256sum" and dr.sha256 else \
-                dst.ssh.run_cancellable(f"{tool} {shlex.quote(staged)}", ev).stdout.split()[0]
+                _hash_of(dst.ssh.run_cancellable(f"{tool} {shlex.quote(staged)}", ev), f"{tool} of {disk.label} on the node")
             dr.checksum_match = src_hash == got
             if not dr.checksum_match:
                 raise RuntimeError(f"{disk.label}: {tool} mismatch (source {src_hash}, destination {got})")

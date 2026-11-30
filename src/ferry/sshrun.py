@@ -61,7 +61,10 @@ class SSH:
         from .events import Cancelled
 
         chan = self.client.get_transport().open_session()
-        chan.exec_command(f"setsid bash -c {shlex.quote('echo $$; ' + cmd)}")
+        # -w: wait for the command and pass on its exit code. Without it setsid forks and returns 0
+        # at once when it is a process-group leader (always the case under sshd), so the command
+        # looked finished and successful before it had run.
+        chan.exec_command(f"setsid -w bash -c {shlex.quote('echo $$; ' + cmd)}")
         out, err, pid = b"", b"", None
         while True:
             while chan.recv_ready():
@@ -71,7 +74,8 @@ class SSH:
             if pid is None and b"\n" in out:
                 first, out = out.split(b"\n", 1)
                 pid = first.strip().decode() or None
-            if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
+            # done only when the command has exited AND all its output has arrived
+            if chan.exit_status_ready() and chan.eof_received and not chan.recv_ready() and not chan.recv_stderr_ready():
                 break
             if ev is not None and ev.is_cancelled():
                 if pid and pid.isdigit():
