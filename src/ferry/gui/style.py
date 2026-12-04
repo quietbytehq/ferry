@@ -97,13 +97,13 @@ QPushButton#ghost {{ background: transparent; border: none; color: {TEAL_DARK}; 
 QPushButton#ghost:hover {{ background: {TEAL_SOFT}; }}
 
 /* ---------- inputs ---------- */
-QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {{
+QLineEdit, QComboBox, QSpinBox, QDateTimeEdit, QPlainTextEdit {{
     background: white; border: 1px solid {BORDER_STRONG}; border-radius: 9px; padding: 6px 10px;
     selection-background-color: {TEAL}; selection-color: white; min-height: 20px;
 }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{ border-color: #B5C2CF; }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus {{ border-color: {TEAL}; }}
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ background: #F3F5F8; color: {FAINT}; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateTimeEdit:focus, QPlainTextEdit:focus {{ border-color: {TEAL}; }}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDateTimeEdit:disabled {{ background: #F3F5F8; color: {FAINT}; }}
 QLineEdit[echoMode="2"] {{ lineedit-password-character: 9679; }}
 QComboBox {{ padding-right: 30px; }}
 QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right; border: none; width: 28px; }}

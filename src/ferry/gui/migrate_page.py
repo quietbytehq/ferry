@@ -5,23 +5,26 @@ from __future__ import annotations
 import time
 from html import escape as esc
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFrame, QScrollArea, QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QAbstractItemView, QDateTimeEdit, QFileDialog, QFrame, QScrollArea, QCheckBox, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import config as cfg
 from ..connectors import connect
 from ..migrate import Options, plan, run
+from ..preflight import FAIL, OK, WARN, Check, PreflightResult
 from ..models import OSFamily, VMSpec, human
 from ..winopt import WinProfile, virtio_supported, windows_ostype
 from . import workers
 from .style import GREEN, MUTED, RED
 from .icons import icon
+from .textsafe import plain_tip
 from .widgets import Banner, Stepper, badge, card, cell, checks_table, fill_checks, page_header, set_icon, subhead, table
 
 SUPPORTED_ROUTES = {("vmware", "proxmox"), ("esxssh", "proxmox"), ("vmware", "hyperv"), ("esxssh", "hyperv")}
+SOURCE_TYPES = tuple(sorted({s for s, _ in SUPPORTED_ROUTES}))   # Proxmox / Hyper-V as a source: not built yet
 STEPS = ["Choose VM", "Destination", "Checks", "Migrate"]
 
 
@@ -55,6 +58,29 @@ def job_plan(src_ep, dst_ep, vm, opt):
         return plan(src, dst, vm, opt)
 
 
+def job_plan_batch(src_ep, dst_ep, vms, opt):
+    """Pre-flight checks for several VMs over one pair of connections. Returns [(name, spec | None, PreflightResult)]
+    plus the free bytes of the target storage (None if unknown)."""
+    from ..trust import TrustError
+
+    out = []
+    with connect(src_ep) as src, connect(dst_ep) as dst:
+        for vm in vms:
+            try:
+                spec, pf = plan(src, dst, vm, opt)
+            except TrustError:
+                raise
+            except Exception as e:  # noqa: BLE001  (one broken VM must not hide the others)
+                spec, pf = None, PreflightResult([Check("Checks", FAIL, f"could not run: {type(e).__name__}: {e}"[:300])])
+            out.append((vm, spec, pf))
+        free = None
+        try:
+            free = next((p.free_bytes for p in dst.storage() if p.name == opt.storage), None)
+        except Exception:  # noqa: BLE001
+            pass
+    return out, free
+
+
 def job_migrate(src_ep, dst_ep, vm, opt, events=None):
     with connect(src_ep) as src, connect(dst_ep) as dst:
         rep = run(src, dst, vm, opt, events)
@@ -72,6 +98,18 @@ class MigratePage(QWidget):
         self.spec: VMSpec | None = None
         self.task = None
         self.running = False
+        self.batch: list[VMSpec] = []          # the selected VMs (one = a normal single migration)
+        self.batch_ok: list[str] = []          # names that passed the checks
+        self.queue: list[str] = []             # still to run
+        self.results: list[tuple] = []         # (name, result, detail)
+        self._in_batch = False
+        self._stop_batch = False
+        self._wait_until = None
+        self._speed = None
+        self._current = ""
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick_wait)
 
         self.steps = Stepper(STEPS)
         self.stack = QStackedWidget()
@@ -121,12 +159,20 @@ class MigratePage(QWidget):
         top.addWidget(src_lbl)
         top.addWidget(self.src_combo)
         top.addWidget(self.refresh_btn)
+        self.export_btn = set_icon(QPushButton("Export list…"), "folder")
+        self.export_btn.setToolTip("Save an Excel sheet of these VMs with sizes, readiness, what to fix first and an "
+                                   "estimated copy time: your planning sheet for migration waves.")
+        self.export_btn.clicked.connect(self._export)
+        top.addWidget(self.export_btn)
         top.addStretch()
         top.addWidget(self.search)
 
         self.vm_table = table(["VM", "State", "vCPU", "Memory", "Firmware", "Disks", "Size", "Used", "Notes"], stretch_col=8)
+        self.vm_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.vm_table.itemSelectionChanged.connect(self._vm_selected)
-        self.vm_table.doubleClicked.connect(lambda *_: self._next())
+        self.sel_lbl = QLabel("Select one VM, or hold Ctrl / Shift to select several and migrate them as a batch.")
+        self.sel_lbl.setObjectName("hint")
+        self.vm_table.doubleClicked.connect(lambda *_: None if self._is_batch() else self._next())
         self.choose_banner = Banner()
 
         w = QWidget()
@@ -135,12 +181,32 @@ class MigratePage(QWidget):
         lay.addLayout(top)
         lay.addWidget(self.choose_banner)
         lay.addWidget(self.vm_table, 1)
+        lay.addWidget(self.sel_lbl)
         return card(w)
+
+    def _export(self):
+        if not self.vms:
+            return
+        from .. import inventory, xlsx
+
+        chosen = self.batch if len(self.batch) > 1 else self.vms
+        name = f"ferry-inventory-{self.src_combo.currentData() or 'vms'}.xlsx".replace(" ", "-")
+        path, _ = QFileDialog.getSaveFileName(self, "Export VM list", name, "Excel workbook (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            r = inventory.rows(chosen)
+            xlsx.write(path, "Inventory", r, inventory.WIDTHS, bold_rows=(0, len(r) - 1))
+            self.choose_banner.show_msg("ok", f"Saved {len(chosen)} VMs to {path}")
+        except OSError as e:
+            self.choose_banner.show_msg("fail", f"Could not save the file. {e}")
 
     def set_endpoints(self, endpoints: dict[str, cfg.Endpoint]):
         self.endpoints = endpoints
         cur_src, cur_dst = self.src_combo.currentData(), self.dst_combo.currentData()
-        for combo, types, cur in ((self.src_combo, ("esxssh", "vmware", "proxmox", "hyperv"), cur_src),
+        for combo, types, cur in ((self.src_combo, SOURCE_TYPES, cur_src),
                                   (self.dst_combo, cfg.DEST_TYPES, cur_dst)):
             combo.blockSignals(True)
             combo.clear()
@@ -152,6 +218,11 @@ class MigratePage(QWidget):
             combo.blockSignals(False)
         if not endpoints:
             self.choose_banner.show_msg("info", "Add your hypervisors on the Connections page first.")
+        elif self.src_combo.count() == 0:
+            self.vm_table.setRowCount(0)
+            self.vms = []
+            self.choose_banner.show_msg("info", "Add a VMware connection (vCenter, ESXi or ESX 3.x) on the Connections page: "
+                                                "Ferry migrates from VMware to Proxmox and Hyper-V.")
         elif not self.vms:
             self._load_vms()
 
@@ -195,9 +266,23 @@ class MigratePage(QWidget):
             self.vm_table.setRowHidden(r, bool(text) and text not in self.vm_table.item(r, 0).text().lower())
 
     def _vm_selected(self):
-        rows = self.vm_table.selectionModel().selectedRows()
-        self.spec = self.vms[self.vm_table.item(rows[0].row(), 0).data(Qt.UserRole)] if rows else None
+        rows = sorted(r.row() for r in self.vm_table.selectionModel().selectedRows() if not self.vm_table.isRowHidden(r.row()))
+        self.batch = [self.vms[self.vm_table.item(r, 0).data(Qt.UserRole)] for r in rows]
+        self.spec = self.batch[0] if self.batch else None
+        if len(self.batch) > 1:
+            total = sum(v.total_provisioned for v in self.batch)
+            self.sel_lbl.setText(f"{len(self.batch)} VMs selected, {human(total)} in total. They are migrated one after another "
+                                 "with the same destination settings.")
+        else:
+            self.sel_lbl.setText("Select one VM, or hold Ctrl / Shift to select several and migrate them as a batch.")
         self._update_nav()
+
+    def _is_batch(self) -> bool:
+        return len(self.batch) > 1
+
+    def _win_ref(self):
+        """The VM the Windows card describes: the first Windows VM of the selection."""
+        return next((v for v in self.batch if v.os_family == OSFamily.WINDOWS), None)
 
     # ============================ step 2: destination ============================
     def _build_dest(self):
@@ -382,15 +467,16 @@ class MigratePage(QWidget):
             if uefi and self.hv_nic.currentIndex() == 2:
                 self.hv_nic.setCurrentIndex(0)
         f.setRowVisible(self.disk_fmt, is_px)
-        is_win = bool(self.spec and self.spec.os_family == OSFamily.WINDOWS)
+        ref = self._win_ref()
+        is_win = ref is not None
         self.win_card.setVisible(is_px and is_win)
         if is_px and is_win:
-            ost = windows_ostype(self.spec.guest_id)
-            ok = virtio_supported(self.spec.guest_id)
+            ost = windows_ostype(ref.guest_id)
+            ok = virtio_supported(ref.guest_id)
             self.win_virtio.setVisible(ok)
-            self.win_tpm.setVisible(self.spec.firmware.value == "uefi")
+            self.win_tpm.setVisible(ref.firmware.value == "uefi")
             self.win_note.setText(
-                f"Detected {self.spec.guest_id or 'Windows'} → Proxmox OS type {ost}. The profile sets the OS type, guest agent, "
+                f"Detected {ref.guest_id or 'Windows'} → Proxmox OS type {ost}. The profile sets the OS type, guest agent, "
                 "fixed memory (no ballooning), discard + SSD emulation and the CPU type. Disks stay on SATA and the network on "
                 "e1000e so Windows boots without new drivers. "
                 + ("After migration, install the guest tools from the CD in Windows, then use 'Switch to VirtIO' on the "
@@ -469,7 +555,8 @@ class MigratePage(QWidget):
             storage=self.storage_combo.currentData() or "",
             bridge=self.bridge_combo.currentText().strip() or ("" if is_hv else "vmbr0"),
             node=None if is_hv else self.node_combo.currentData(),
-            new_name=(self.new_name.text().strip() or None) if self.spec and self.new_name.text().strip() != self.spec.name else None,
+            new_name=None if self._is_batch() else (
+                (self.new_name.text().strip() or None) if self.spec and self.new_name.text().strip() != self.spec.name else None),
             disk_bus=None if is_hv else self.disk_bus.currentData(),
             nic_model=None if is_hv else self.nic_model.currentData(),
             legacy_nic=self.hv_nic.currentData() if is_hv else None,
@@ -512,19 +599,41 @@ class MigratePage(QWidget):
         lay.addWidget(self.summary)
         lay.addWidget(self.check_banner)
         lay.addWidget(self.check_table, 1)
+        self.later = QCheckBox("Start later, at")
+        self.later.setToolTip("Ferry waits on the Migrate step and starts by itself. Keep Ferry open and this computer awake.")
+        self.when = QDateTimeEdit()
+        self.when.setDisplayFormat("ddd d MMM yyyy  HH:mm")
+        self.when.setButtonSymbols(QDateTimeEdit.NoButtons)
+        self.when.setMinimumWidth(210)
+        self.when.setEnabled(False)
+        self.later.toggled.connect(self._later_toggled)
         row = QHBoxLayout()
+        row.addWidget(self.later)
+        row.addWidget(self.when)
         row.addStretch()
         row.addWidget(self.recheck)
         lay.addLayout(row)
         self.checks_passed = False
         return card(w, title="Pre-flight checks", icon_name="shield")
 
+    def _later_toggled(self, on):
+        self.when.setEnabled(on)
+        if on and self.when.dateTime() < QDateTime.currentDateTime():
+            self.when.setDateTime(QDateTime.currentDateTime().addSecs(3600))
+        self._update_nav()
+
     def _run_checks(self):
         self.checks_passed = False
+        self.batch_ok = []
         self.check_table.setRowCount(0)
         self.recheck.setEnabled(False)
-        self.check_banner.show_msg("info", "Checking the source VM, destination space, staging space and tools…")
         self._update_nav()
+        if self._is_batch():
+            self.check_banner.show_msg("info", f"Checking {len(self.batch)} VMs: source, destination space, staging space and tools…")
+            workers.start(job_plan_batch, self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()],
+                          [v.name for v in self.batch], self._options(), on_done=self._batch_checks_done, on_error=self._checks_error)
+            return
+        self.check_banner.show_msg("info", "Checking the source VM, destination space, staging space and tools…")
         workers.start(job_plan, self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()],
                       self.spec.name, self._options(), on_done=self._checks_done, on_error=self._checks_error)
 
@@ -542,6 +651,36 @@ class MigratePage(QWidget):
         else:
             n = sum(1 for c in pf.checks if c.status == "fail")
             self.check_banner.show_msg("fail", f"{n} check(s) failed. Fix the items marked in red, then run the checks again.")
+        self._update_nav()
+
+    def _batch_checks_done(self, res):
+        results, free = res
+        self.recheck.setEnabled(True)
+        rows, need = [], 0
+        for name, spec, pf in results:
+            fails = [c for c in pf.checks if c.status == FAIL]
+            warns = [c for c in pf.checks if c.status == WARN]
+            if pf.passed:
+                self.batch_ok.append(name)
+                need += int((spec.total_provisioned if spec else 0) * (1 + self.margin.value() / 100))
+                rows.append(Check(name, OK, "ready" + (f" ({len(warns)} warning(s))" if warns else "")))
+            else:
+                rows.append(Check(name, FAIL, f"skipped: {len(fails)} check(s) failed"))
+            rows += [Check("      " + c.name, c.status, c.detail) for c in fails + warns]
+        if free is not None and need > free and len(self.batch_ok) > 1:
+            rows.insert(0, Check("Space for the whole batch", WARN,
+                                 f"the ready VMs need up to {human(need)} together, {self.storage_combo.currentData()} has "
+                                 f"{human(free)} free: each VM is checked again before it starts, later ones may be skipped"))
+        fill_checks(self.check_table, rows)
+        self.checks_passed = bool(self.batch_ok)
+        n, ok = len(results), len(self.batch_ok)
+        if ok == n:
+            self.check_banner.show_msg("ok", f"All {n} VMs passed the checks. Ready to migrate.")
+        elif ok:
+            self.check_banner.show_msg("warn", f"{ok} of {n} VMs passed. Start now to migrate those {ok}, or fix the items marked "
+                                               "in red and run the checks again.")
+        else:
+            self.check_banner.show_msg("fail", "No VM passed the checks. Fix the items marked in red, then run the checks again.")
         self._update_nav()
 
     # ============================ step 4: run ============================
@@ -563,6 +702,11 @@ class MigratePage(QWidget):
         self.log.setObjectName("log")
         self.result_table = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.result_table.hide()
+        self.batch_table = table(["VM", "Status", "Details"], stretch_col=2)
+        self.batch_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.batch_head = subhead("Batch")
+        self.batch_table.hide()
+        self.batch_head.hide()
         self.cancel_btn = QPushButton("Cancel migration")
         self.cancel_btn.setObjectName("danger")
         set_icon(self.cancel_btn, "stop")
@@ -585,6 +729,8 @@ class MigratePage(QWidget):
         lay.addWidget(self.bar)
         lay.addWidget(self.bar_lbl)
         lay.addWidget(self.run_banner)
+        lay.addWidget(self.batch_head)
+        lay.addWidget(self.batch_table)
         lay.addWidget(self.result_table)
         lay.addSpacing(4)
         lay.addWidget(subhead("Activity"))
@@ -593,19 +739,140 @@ class MigratePage(QWidget):
         return card(w)
 
     def _start(self):
-        vm = self.spec.name
         dst = self.dst_combo.currentData()
-        msg = (f"Migrate '{vm}' to {dst} ({self.storage_combo.currentData()})?\n\n"
-               "The source VM must stay powered off during the copy. The source itself is not changed.")
+        names = list(self.batch_ok) if self._is_batch() else [self.spec.name]
+        when = self.when.dateTime() if self.later.isChecked() else None
+        if when is not None and when <= QDateTime.currentDateTime():
+            when = None
+        what = f"'{names[0]}'" if len(names) == 1 else f"{len(names)} VMs, one after another,"
+        msg = (f"Migrate {what} to {dst} ({self.storage_combo.currentData()})"
+               + (f", starting {when.toString('ddd d MMM, HH:mm')}" if when else "") + "?\n\n"
+               "A source VM must stay powered off while it is copied. The source itself is not changed."
+               + ("\n\nKeep Ferry open and this computer awake until then." if when else ""))
         if QMessageBox.question(self, "Start migration", msg) != QMessageBox.Yes:
             return False
-        self._launch(self.endpoints[self.src_combo.currentData()], self.endpoints[dst], vm, self._options(),
-                     f"Starting migration of {vm} → {dst}")
-        return True
-
-    def _launch(self, src_ep, dst_ep, vm, opt, first_line):
+        self._run_src, self._run_dst, self._run_opt = self.endpoints[self.src_combo.currentData()], self.endpoints[dst], self._options()
+        self.queue, self.results = names, []
+        self._in_batch, self._stop_batch = len(names) > 1, False
         self.running = True
         self.log.clear()
+        self.run_banner.hide()
+        self.result_table.hide()
+        self.pct_lbl.setText("")
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        self.bar_lbl.setText("")
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.show()
+        self.batch_head.setVisible(self._in_batch)
+        self.batch_table.setVisible(self._in_batch)
+        if self._in_batch:
+            t = self.batch_table
+            t.setRowCount(0)
+            for i, n in enumerate(names):
+                t.insertRow(i)
+                t.setItem(i, 0, cell(n, bold=True))
+                t.setItem(i, 1, badge("waiting", "muted"))
+                t.setItem(i, 2, cell(""))
+            t.setMaximumHeight(46 + 40 * min(len(names), 5))
+        if when:
+            self._wait_until = when
+            self.cancel_btn.setText("Cancel")
+            self._tick_wait()
+            self._timer.start()
+        else:
+            self._run_next()
+        return True
+
+    def _tick_wait(self):
+        if self._wait_until is None:
+            self._timer.stop()
+            return
+        left = QDateTime.currentDateTime().secsTo(self._wait_until)
+        if left <= 0:
+            self._timer.stop()
+            self._wait_until = None
+            self._run_next()
+            return
+        h, m, sec = left // 3600, left % 3600 // 60, left % 60
+        self.stage_lbl.setText(f"Scheduled: starts {self._wait_until.toString('ddd d MMM, HH:mm')}")
+        self.bar_lbl.setText(f"in {h} h {m:02d} min {sec:02d} s. Keep Ferry open and this computer awake.")
+
+    def _batch_row(self, name, status, tone, detail=""):
+        for r in range(self.batch_table.rowCount()):
+            if self.batch_table.item(r, 0).text() == name:
+                self.batch_table.setItem(r, 1, badge(status, tone))
+                it = cell(detail)
+                it.setToolTip(plain_tip(detail))
+                self.batch_table.setItem(r, 2, it)
+                self.batch_table.scrollToItem(self.batch_table.item(r, 0))
+                return
+
+    def _run_next(self):
+        """Start the next VM of the queue, or finish."""
+        if self._stop_batch:
+            for n in self.queue:
+                self._batch_row(n, "not started", "muted", "batch stopped")
+                self.results.append((n, "not started", "batch stopped"))
+            self.queue = []
+        if not self.queue:
+            self._batch_finished()
+            return
+        name = self.queue.pop(0)
+        self.cancel_btn.setText("Stop batch" if self._in_batch else "Cancel migration")
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.show()
+        if self._in_batch:
+            done = len(self.results)
+            self._batch_row(name, "running", "info", f"VM {done + 1} of {done + 1 + len(self.queue)}")
+            self.run_banner.hide()
+            self.result_table.hide()
+        self._launch(self._run_src, self._run_dst, name, self._run_opt, f"Starting migration of {name} → {self._run_dst.name}",
+                     keep_log=bool(self.results))
+
+    def _batch_step(self, name, result, detail):
+        """One VM of the queue ended (any way): record it and move on."""
+        self.results.append((name, result, detail))
+        if self._in_batch:
+            tone = {"success": "ok", "cancelled": "warn"}.get(result, "fail")
+            self._batch_row(name, {"success": "migrated", "cancelled": "cancelled"}.get(result, "failed"), tone, detail)
+        if result == "cancelled":
+            self._stop_batch = True
+        if self.queue or self._stop_batch:
+            self.running = True
+            QTimer.singleShot(300, self._run_next)
+        else:
+            self._batch_finished()
+
+    def _batch_finished(self):
+        self.running = False
+        self.cancel_btn.hide()
+        self.bar.setRange(0, 1000)
+        if self._in_batch:
+            ok = [n for n, r, _ in self.results if r == "success"]
+            bad = [n for n, r, _ in self.results if r not in ("success", "not started")]
+            skipped = [n for n, r, _ in self.results if r == "not started"]
+            self.stage_lbl.setText("Batch finished")
+            self.result_table.hide()
+            text = f"{len(ok)} of {len(self.results)} VMs migrated and verified."
+            if bad:
+                text += f" Not migrated: {', '.join(bad)}."
+            if skipped:
+                text += f" Not started: {', '.join(skipped)}."
+            text += " Details for each VM are on the History page."
+            self.run_banner.show_msg("ok" if len(ok) == len(self.results) else ("warn" if ok else "fail"), text)
+            self._log(f"Batch finished: {len(ok)} migrated, {len(bad)} failed, {len(skipped)} not started", "ok" if not bad else "warn")
+        self._in_batch = False
+        self.finished.emit()
+        self._update_nav()
+
+    def _launch(self, src_ep, dst_ep, vm, opt, first_line, keep_log=False):
+        self.running = True
+        self._current = vm
+        if keep_log:
+            self.log.appendPlainText("")
+        else:
+            self.log.clear()
         self.result_table.hide()
         self.run_banner.hide()
         self.bar.setValue(0)
@@ -674,7 +941,19 @@ class MigratePage(QWidget):
         self.pct_lbl.setText(f"{int(100 * done / total) if total else 0}%")
 
     def _cancel(self):
-        if self.task and QMessageBox.question(self, "Cancel", "Stop the migration? The half-built VM will be removed.") == QMessageBox.Yes:
+        if self._wait_until is not None:          # still waiting for the scheduled time: nothing has started
+            self._timer.stop()
+            self._wait_until = None
+            self.running = self._in_batch = False
+            self.queue = []
+            self.stage_lbl.setText("Ready")
+            self.bar_lbl.setText("")
+            self._goto(2)
+            return
+        q = ("Stop the batch? The VM being copied now is rolled back and the remaining VMs are not started."
+             if self._in_batch else "Stop the migration? The half-built VM will be removed.")
+        if self.task and QMessageBox.question(self, "Cancel", q) == QMessageBox.Yes:
+            self._stop_batch = True
             self.task.cancel()
             self.cancel_btn.setEnabled(False)
             self._log("Cancelling…", "warn")
@@ -684,6 +963,11 @@ class MigratePage(QWidget):
         self.bar.setRange(0, 1000)
         self.cancel_btn.hide()
         self.run_banner.show_msg("fail", f"Migration stopped: {e}")
+        self._log(f"Migration stopped: {e}", "error")
+        if self._in_batch:
+            self._batch_step(getattr(self, "_current", "?"), "failed", str(e)[:200])
+            return
+        self.finished.emit()
         self._update_nav()
 
     def _migrate_done(self, rep):
@@ -718,6 +1002,12 @@ class MigratePage(QWidget):
         t.setVisible(bool(rep.disks))
         t.setMaximumHeight(46 + 40 * len(rep.disks))
         self._log(f"Report saved: {rep.path}")
+        if self._in_batch:
+            secs = sum(d.seconds for d in rep.disks)
+            detail = (f"VM {rep.vmid}, {human(sum(d.size for d in rep.disks))} in {int(secs // 60)} min, boot test: {rep.boot}"
+                      if rep.result == "success" else (rep.error or rep.result))
+            self._batch_step(rep.vm, rep.result, str(detail)[:200])
+            return
         self.finished.emit()
         self._update_nav()
 
@@ -726,6 +1016,8 @@ class MigratePage(QWidget):
         self.stack.setCurrentIndex(idx)
         self.steps.set(idx)
         if idx == 1 and self.spec:
+            self.new_name.setEnabled(not self._is_batch())
+            self.new_name.setToolTip("In a batch every VM keeps its own name." if self._is_batch() else "")
             if not self.new_name.text() or getattr(self, "_name_for", None) != self.spec.name:
                 self.new_name.setText(self.spec.name)
                 self._name_for = self.spec.name
@@ -735,9 +1027,13 @@ class MigratePage(QWidget):
                 self._apply_dest_type(self._dest_type)
         if idx == 2:
             vm = self.spec
+            head = (f"<b>{len(self.batch)} VMs</b> &nbsp;·&nbsp; {sum(len(v.disks) for v in self.batch)} disk(s), "
+                    f"{human(sum(v.total_provisioned for v in self.batch))} in total · migrated one after another<br>"
+                    if self._is_batch() else
+                    f"<b>{esc(vm.name)}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
+                    f"{human(vm.total_provisioned)} · {vm.firmware.value.upper()}<br>")
             self.summary.setText(
-                f"<b>{esc(vm.name)}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
-                f"{human(vm.total_provisioned)} · {vm.firmware.value.upper()}<br>"
+                head +
                 f"<span style='color:{MUTED}'>{esc(str(self.src_combo.currentData()))} → {esc(str(self.dst_combo.currentData()))}"
                 f"{(' · ' + esc(str(self.node_combo.currentData()))) if self._dest_type == 'proxmox' else ''} · "
                 f"{esc(str(self.storage_combo.currentData()))} · {esc(self.bridge_combo.currentText())}</span>")
@@ -752,13 +1048,16 @@ class MigratePage(QWidget):
         set_icon(self.next, {0: "arrow-right", 1: "shield", 2: "play", 3: "plus"}.get(i, "arrow-right"))
         self.next.setLayoutDirection(Qt.RightToLeft if i in (0,) else Qt.LeftToRight)
         if i == 0:
-            self.next.setText("Next")
+            self.next.setText(f"Next ({len(self.batch)} VMs)" if self._is_batch() else "Next")
             self.next.setEnabled(self.spec is not None)
         elif i == 1:
             self.next.setText("Run checks")
             self.next.setEnabled(self.storage_combo.count() > 0 and self._route_ok() and bool(self.bridge_combo.currentText().strip()))
         elif i == 2:
-            self.next.setText("Start migration")
+            n = len(self.batch_ok)
+            later = self.later.isChecked()
+            self.next.setText((f"Schedule {n} VMs" if later else f"Migrate {n} VMs") if self._is_batch()
+                              else ("Schedule migration" if later else "Start migration"))
             self.next.setEnabled(self.checks_passed)
         else:
             self.next.setText("New migration")
@@ -785,6 +1084,10 @@ class MigratePage(QWidget):
             self._update_nav()
         elif i == 3 and not self.running:
             self.spec = None
+            self.batch, self.batch_ok = [], []
+            self.batch_table.hide()
+            self.batch_head.hide()
+            self.later.setChecked(False)
             self.vm_table.clearSelection()
             self._load_vms()
             self._goto(0)
