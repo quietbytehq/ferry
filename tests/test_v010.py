@@ -41,7 +41,10 @@ def test_xlsx_is_valid_and_keeps_formulas_as_text(tmp_path):
 
 @pytest.fixture
 def page(tmp_path, monkeypatch):
-    pytest.importorskip("PySide6.QtWidgets")                      # CI runners have no libEGL: runs on desktops only
+    try:                                                          # CI runners have no libEGL: runs on desktops only
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError as e:                                      # (importorskip no longer skips on a failing import)
+        pytest.skip(f"Qt widgets not available: {e}")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
