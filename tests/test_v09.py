@@ -288,3 +288,19 @@ def test_tooltip_and_icons_are_safe(tmp_path, monkeypatch):
     icons.icon_path.cache_clear()
     p = icons.icon_path("ok", "#000000")
     assert str(tmp_path) in p.replace("/", __import__("os").sep) or str(tmp_path) in p
+
+
+def test_system_proxy_is_bypassed(monkeypatch):
+    import importlib
+
+    import requests.utils
+
+    import ferry
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert requests.utils.get_environ_proxies("https://172.16.0.44:8006/api2/json")      # the proxy would be used…
+    importlib.reload(ferry)
+    assert requests.utils.get_environ_proxies("https://172.16.0.44:8006/api2/json") == {}  # …Ferry bypasses it
+    assert requests.utils.get_environ_proxies("https://pve1.example.org:8006/") == {}
