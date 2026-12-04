@@ -13,6 +13,7 @@ from .. import __version__
 from .connections import ConnectionsPage
 from .history import HistoryPage
 from .migrate_page import MigratePage
+from .icons import icon
 from .style import QSS, force_light
 
 ICON_PATH = Path(__file__).with_name("ferry.svg")
@@ -41,39 +42,68 @@ class MainWindow(QMainWindow):
         # sidebar
         side = QWidget()
         side.setObjectName("sidebar")
-        side.setFixedWidth(220)
+        side.setAttribute(Qt.WA_StyledBackground, True)
+        side.setFixedWidth(228)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(16, 22, 16, 18)
-        sl.setSpacing(6)
+        sl.setContentsMargins(14, 22, 14, 16)
+        sl.setSpacing(4)
         logo = QLabel()
-        logo.setPixmap(QIcon(str(ICON_PATH)).pixmap(QSize(56, 56)))
+        logo.setPixmap(QIcon(str(ICON_PATH)).pixmap(QSize(46, 46)))
         name = QLabel("Ferry")
         name.setObjectName("appname")
         tag = QLabel("VM migration")
         tag.setObjectName("tagline")
         brand = QHBoxLayout()
+        brand.setContentsMargins(6, 0, 0, 0)
+        brand.setSpacing(10)
         brand.addWidget(logo)
         bcol = QVBoxLayout()
         bcol.setSpacing(0)
         bcol.addWidget(name)
         bcol.addWidget(tag)
         brand.addLayout(bcol, 1)
+        brand.setAlignment(Qt.AlignTop)
         sl.addLayout(brand)
-        sl.addSpacing(22)
+        sl.addSpacing(26)
+        cap = QLabel("WORKSPACE")
+        cap.setObjectName("navcaption")
+        sl.addWidget(cap)
+        sl.addSpacing(4)
 
         self.group = QButtonGroup(self)
-        for i, (label, page) in enumerate([("⇄   Migrate", self.migrate), ("⛁   Connections", self.connections), ("☰   History", self.history)]):
+        for i, (label, ic, page) in enumerate([("Migrate", "migrate", self.migrate),
+                                               ("Connections", "server", self.connections),
+                                               ("History", "history", self.history)]):
             b = QPushButton(label)
             b.setObjectName("navbtn")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
+            b.setIcon(icon(ic, "#8DB4C9", 19, checked_color="#FFFFFF"))
+            b.setIconSize(QSize(19, 19))
             b.clicked.connect(lambda _=False, p=page: self.show_page(p))
             self.group.addButton(b, i)
             sl.addWidget(b)
         sl.addStretch()
-        ver = QLabel(f"Version {__version__}\nby Quiet Byte")
+
+        foot = QWidget()
+        foot.setObjectName("sidefoot")
+        foot.setAttribute(Qt.WA_StyledBackground, True)
+        fl = QVBoxLayout(foot)
+        fl.setContentsMargins(12, 10, 12, 10)
+        fl.setSpacing(2)
+        self.foot_conn = QLabel()
+        self.foot_conn.setObjectName("footstrong")
+        self.foot_hist = QLabel()
+        fl.addWidget(self.foot_conn)
+        fl.addWidget(self.foot_hist)
+        sl.addWidget(foot)
+        sl.addSpacing(8)
+        ver = QLabel(f"Version {__version__}  ·  Quiet Byte")
         ver.setObjectName("version")
+        ver.setContentsMargins(6, 0, 0, 0)
         sl.addWidget(ver)
+        self.connections.changed.connect(self._update_foot)
+        self.migrate.finished.connect(self._update_foot)
 
         root = QWidget()
         rl = QHBoxLayout(root)
@@ -84,8 +114,20 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self.migrate.set_endpoints(self.connections.endpoints)
+        self._update_foot()
         # first run: start on Connections so the user can add hosts
         self.show_page(self.migrate if self.connections.endpoints else self.connections)
+
+    def _update_foot(self):
+        n = len(self.connections.endpoints)
+        self.foot_conn.setText(f"{n} connection{'s' if n != 1 else ''}")
+        try:
+            from ..migrate import REPORT_DIR
+
+            runs = len(list(REPORT_DIR.glob("*.json"))) if REPORT_DIR.exists() else 0
+        except Exception:  # noqa: BLE001
+            runs = 0
+        self.foot_hist.setText(f"{runs} migration{'s' if runs != 1 else ''} in history")
 
     def _resume(self, report):
         self.show_page(self.migrate)

@@ -12,12 +12,15 @@ from .. import config as cfg
 from ..connectors import connect
 from . import workers
 from .style import GREEN, MUTED, RED
-from .widgets import Banner, card, cell, page_header, table
+from .widgets import Banner, EmptyState, badge, card, cell, icon_cell, page_header, set_icon, table
 
 
 def test_endpoint(ep: cfg.Endpoint) -> str:
     with connect(ep) as c:
         return getattr(c, "version", "connected")
+
+
+HINT_W = 540
 
 
 class ConnectionDialog(QDialog):
@@ -65,13 +68,13 @@ class ConnectionDialog(QDialog):
         self.ssh_user.setPlaceholderText("root")
         self.ssh_key = QLineEdit()
         self.ssh_key.setPlaceholderText("empty = Ferry's own key (Set up SSH key) or your default keys")
-        browse = QPushButton("Browse…")
+        browse = set_icon(QPushButton("Browse…"), "folder")
         browse.clicked.connect(self._pick_key)
-        self.setup_key = QPushButton("Set up SSH key")
+        self.setup_key = set_icon(QPushButton("Set up SSH key"), "key")
         self.setup_key.setToolTip("Create Ferry's own key and install it on this Proxmox host using the password above. "
                                   "On a cluster this covers every node.")
         self.setup_key.clicked.connect(self._setup_key)
-        self.remove_key = QPushButton("Remove Ferry key")
+        self.remove_key = set_icon(QPushButton("Remove Ferry key"), "trash")
         self.remove_key.setToolTip("Remove Ferry's key from this Proxmox host (on a cluster: from every node)")
         self.remove_key.clicked.connect(self._remove_key)
         keyrow = QWidget()
@@ -107,11 +110,12 @@ class ConnectionDialog(QDialog):
             self.form.addRow(label, w)
             self.rows[key] = w
         self.hint = QLabel()
-        self.hint.setObjectName("muted")
+        self.hint.setObjectName("hint")
         self.hint.setWordWrap(True)
+        self.hint.setMinimumWidth(HINT_W)  # keeps the dialog at least this wide (the layout's minimum size wins)
         self.banner = Banner()
 
-        test_btn = QPushButton("Test connection")
+        test_btn = set_icon(QPushButton("Test connection"), "plug")
         test_btn.clicked.connect(self._test)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setObjectName("primary")
@@ -234,6 +238,9 @@ class ConnectionDialog(QDialog):
             "hyperv": "The host needs PowerShell remoting (Enable-PSRemoting -Force) and file sharing with admin shares (C$, D$). "
                       "Use a local administrator account.",
         }[t])
+        # a wrapped label doesn't report its real height to a minimum-size layout: reserve it, or the
+        # rows above get squeezed into it
+        self.hint.setMinimumHeight(self.hint.heightForWidth(max(self.hint.width(), HINT_W)))
         self.adjustSize()
 
     def _load(self, ep: cfg.Endpoint):
@@ -331,25 +338,33 @@ class ConnectionDialog(QDialog):
         self.accept()
 
 
+# platform → (icon, colour) for the connections list
+PLATFORM_ICON = {"vmware": ("server", "#3E8EDE"), "esxssh": ("server", "#7A8C9E"),
+                 "proxmox": ("server", "#E57000"), "hyperv": ("server", "#0078D4")}
+
+
 class ConnectionsPage(QWidget):
     changed = Signal()
 
     def __init__(self):
         super().__init__()
         self.endpoints: dict[str, cfg.Endpoint] = {}
-        add = QPushButton("+  Add connection")
+        add = QPushButton("Add connection")
         add.setObjectName("primary")
+        set_icon(add, "plus")
+        add.setCursor(Qt.PointingHandCursor)
         add.clicked.connect(self.add)
 
         self.table = table(["Name", "Platform", "Host", "User", "Status"], stretch_col=4)
         self.table.doubleClicked.connect(lambda *_: self.edit())
         self.table.itemSelectionChanged.connect(self._sel)
 
-        self.btn_test = QPushButton("Test")
-        self.btn_edit = QPushButton("Edit")
+        self.btn_test = set_icon(QPushButton("Test"), "plug")
+        self.btn_edit = set_icon(QPushButton("Edit"), "edit")
         self.btn_del = QPushButton("Remove")
         self.btn_del.setObjectName("danger")
-        self.btn_test_all = QPushButton("Test all")
+        set_icon(self.btn_del, "trash")
+        self.btn_test_all = set_icon(QPushButton("Test all"), "plug")
         self.btn_test.clicked.connect(self.test_selected)
         self.btn_edit.clicked.connect(self.edit)
         self.btn_del.clicked.connect(self.remove)
@@ -360,9 +375,14 @@ class ConnectionsPage(QWidget):
         row.addStretch()
         row.addWidget(self.btn_test_all)
 
-        self.empty = QLabel("No connections yet. Add your VMware/ESX hosts, your Proxmox cluster and your Hyper-V host to get started.")
-        self.empty.setObjectName("muted")
-        self.empty.setAlignment(Qt.AlignCenter)
+        first = QPushButton("Add your first connection")
+        first.setObjectName("primary")
+        set_icon(first, "plus")
+        first.setCursor(Qt.PointingHandCursor)
+        first.clicked.connect(self.add)
+        self.empty = EmptyState("server", "No connections yet",
+                                "Add your VMware or ESX hosts, your Proxmox cluster and your Hyper-V host. "
+                                "Ferry keeps the passwords in your system keyring.", first)
         self.banner = Banner()
 
         lay = QVBoxLayout(self)
@@ -391,13 +411,16 @@ class ConnectionsPage(QWidget):
             r = self.table.rowCount()
             self.table.insertRow(r)
             self.table.setItem(r, 0, cell(ep.name, data=ep.name, bold=True))
-            self.table.setItem(r, 1, cell(cfg.TYPE_LABELS[ep.type] + (" (legacy TLS)" if ep.legacy_tls else "")))
+            ic, col = PLATFORM_ICON.get(ep.type, ("server", MUTED))
+            self.table.setItem(r, 1, icon_cell(cfg.TYPE_LABELS[ep.type] + (" (legacy TLS)" if ep.legacy_tls else ""), ic, col))
             self.table.setItem(r, 2, cell(ep.host))
             self.table.setItem(r, 3, cell(ep.user))
-            self.table.setItem(r, 4, cell("not tested", MUTED))
+            self.table.setItem(r, 4, badge("not tested", "muted"))
         has = bool(self.endpoints)
         self.table.setVisible(has)
         self.empty.setVisible(not has)
+        for b in (self.btn_test, self.btn_edit, self.btn_del, self.btn_test_all):
+            b.setVisible(has)
         self._sel()
         self.changed.emit()
 
@@ -422,7 +445,10 @@ class ConnectionsPage(QWidget):
     def _set_status(self, name, text, color):
         r = self._row_of(name)
         if r >= 0:
-            self.table.setItem(r, 4, cell(text, color))
+            tone = {GREEN: "ok", RED: "fail"}.get(color, "muted")
+            it = badge(text, tone)
+            it.setToolTip(text)
+            self.table.setItem(r, 4, it)
 
     # ---- actions -----------------------------------------------------------------
     def add(self):
@@ -481,5 +507,5 @@ class ConnectionsPage(QWidget):
     def _test(self, ep):
         self._set_status(ep.name, "connecting…", MUTED)
         workers.start(test_endpoint, ep,
-                      on_done=lambda v, n=ep.name: self._set_status(n, f"✔  {v}", GREEN),
-                      on_error=lambda e, n=ep.name: self._set_status(n, f"✘  {e}", RED))
+                      on_done=lambda v, n=ep.name: self._set_status(n, f"connected · {v}", GREEN),
+                      on_error=lambda e, n=ep.name: self._set_status(n, f"failed · {str(e)[:90]}", RED))

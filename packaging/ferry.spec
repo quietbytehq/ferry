@@ -12,6 +12,7 @@ hidden = (
     + collect_submodules("smbclient")
     + collect_submodules("smbprotocol")
     + collect_submodules("spnego")
+    + ["PySide6.QtSvg"]  # Ferry's line icons are drawn from SVG
     + ["ferry.connectors.vmware", "ferry.connectors.esxssh", "ferry.connectors.proxmox", "ferry.connectors.hyperv"]
 )
 datas = [("../src/ferry/gui/ferry.svg", "ferry/gui")] + collect_data_files("pyVmomi")

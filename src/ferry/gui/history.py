@@ -23,9 +23,10 @@ from .widgets import Banner
 from ..migrate import REPORT_DIR
 from ..models import human
 from .style import AMBER, GREEN, MUTED, RED
-from .widgets import card, cell, checks_table, fill_checks, page_header, table
+from .widgets import badge, card, cell, checks_table, fill_checks, page_header, set_icon, subhead, table
 
 RESULT_COL = {"success": GREEN, "failed": RED, "aborted": AMBER, "cancelled": AMBER}
+RESULT_TONE = {"success": "ok", "failed": "fail", "aborted": "warn", "cancelled": "warn"}
 
 
 def job_switch(ep, node, vmid, tweaks, remove_tools, events=None):
@@ -96,16 +97,17 @@ class HistoryPage(QWidget):
     def __init__(self):
         super().__init__()
         self.reports: list[dict] = []
-        refresh = QPushButton("Refresh")
+        refresh = set_icon(QPushButton("Refresh"), "refresh")
         refresh.clicked.connect(self.reload)
-        folder = QPushButton("Open reports folder")
+        folder = set_icon(QPushButton("Reports folder"), "folder")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(REPORT_DIR))))
         self.virtio_btn = QPushButton("Switch to VirtIO…")
         self.virtio_btn.setObjectName("primary")
+        set_icon(self.virtio_btn, "zap")
         self.virtio_btn.setEnabled(False)
         self.virtio_btn.setToolTip("For Windows VMs migrated to Proxmox with VirtIO preparation, after the guest tools are installed")
         self.virtio_btn.clicked.connect(self._switch)
-        self.resume_btn = QPushButton("Resume…")
+        self.resume_btn = set_icon(QPushButton("Resume…"), "resume")
         self.resume_btn.setEnabled(False)
         self.resume_btn.setToolTip("Continue a failed migration from the disk that failed; finished disks are kept")
         self.resume_btn.clicked.connect(self._resume)
@@ -125,20 +127,22 @@ class HistoryPage(QWidget):
         self.detail_sub = QLabel("")
         self.detail_sub.setObjectName("muted")
         self.detail_sub.setWordWrap(True)
+        self.detail_sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.detail_banner = Banner()
         self.disks = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.checks = checks_table()
         d = QWidget()
         dl = QVBoxLayout(d)
         dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(8)
         dl.addWidget(self.detail_title)
         dl.addWidget(self.detail_sub)
-        lbl1 = QLabel("Disk verification")
-        lbl1.setObjectName("muted")
-        dl.addWidget(lbl1)
+        dl.addWidget(self.detail_banner)
+        dl.addSpacing(4)
+        dl.addWidget(subhead("Disk verification"))
         dl.addWidget(self.disks)
-        lbl2 = QLabel("Pre-flight checks")
-        lbl2.setObjectName("muted")
-        dl.addWidget(lbl2)
+        dl.addSpacing(4)
+        dl.addWidget(subhead("Pre-flight checks"))
         dl.addWidget(self.checks, 1)
 
         split = QSplitter(Qt.Vertical)
@@ -170,7 +174,7 @@ class HistoryPage(QWidget):
             t.insertRow(i)
             vals = [cell(r.get("started", "").replace("T", "  ").replace("+00:00", ""), data=i), cell(r.get("vm", ""), bold=True),
                     cell(r.get("source", "")), cell(r.get("destination", "")),
-                    cell(r.get("result", "").capitalize(), RESULT_COL.get(r.get("result"), MUTED), bold=True),
+                    badge(r.get("result", "").capitalize(), RESULT_TONE.get(r.get("result"), "muted")),
                     cell(r.get("vmid") or "—")]
             for c, it in enumerate(vals):
                 t.setItem(i, c, it)
@@ -184,18 +188,30 @@ class HistoryPage(QWidget):
         self.virtio_btn.setEnabled(r.get("result") == "success" and r.get("virtio") == "prepared")
         self.resume_btn.setEnabled(bool(r.get("resumable")))
         self.detail_title.setText(f"{r.get('vm')}  →  {r.get('destination')}")
-        bits = [f"Result: {r.get('result')}", f"Boot test: {r.get('boot')}", f"Finished: {r.get('finished', '').replace('T', ' ')}"]
+        meta = [f"From {r.get('source', '?')}"]
+        if r.get("vmid"):
+            meta.append(f"VM ID {r.get('vmid')}")
+        if r.get("boot"):
+            meta.append(f"boot test: {r.get('boot')}")
+        if r.get("finished"):
+            meta.append(f"finished {r.get('finished', '').replace('T', ' ').replace('+00:00', ' UTC')}")
+        self.detail_sub.setText("  ·  ".join(meta) + f"\nReport: {r['_path']}")
+        notes = []
         if r.get("resumable"):
-            bits.append("Finished disks were kept: fix the cause above, then click 'Resume…' to continue from the failed disk")
+            notes.append("Finished disks were kept: fix the cause, then click 'Resume…' to continue from the failed disk.")
         if r.get("virtio") == "prepared":
-            bits.append("VirtIO: drivers attached. Install virtio-win-guest-tools.exe from the CD in Windows, then click 'Switch to VirtIO…'")
+            notes.append("VirtIO drivers attached. Install virtio-win-guest-tools.exe from the CD in Windows, then click 'Switch to VirtIO…'.")
         elif r.get("virtio") == "switched":
-            bits.append("VirtIO: switched (VirtIO SCSI disks, VirtIO network)")
+            notes.append("Switched to VirtIO (VirtIO SCSI disks, VirtIO network).")
         if r.get("error"):
-            bits.append(f"Error: {r['error']}")
-        bits.append(f"Report file: {r['_path']}")
-        self.detail_sub.setText("\n".join(bits))
-        yn = lambda v: cell("—", MUTED) if v is None else (cell("✔ yes", GREEN) if v else cell("✘ NO", RED))  # noqa: E731
+            self.detail_banner.show_msg("fail", r["error"] + ("\n" + " ".join(notes) if notes else ""))
+        elif notes:
+            self.detail_banner.show_msg("info", " ".join(notes))
+        elif r.get("result") == "success":
+            self.detail_banner.show_msg("ok", "Migrated and verified.")
+        else:
+            self.detail_banner.hide()
+        yn = lambda v: cell("—", MUTED) if v is None else (badge("yes", "ok") if v else badge("NO", "fail"))  # noqa: E731
         self.disks.setRowCount(0)
         for d in r.get("disks", []):
             i = self.disks.rowCount()
@@ -204,7 +220,7 @@ class HistoryPage(QWidget):
                                     yn(d.get("size_match")), yn(d.get("checksum_match")), yn(d.get("compare_identical")),
                                     cell(f"{d.get('seconds', 0):.0f} s")]):
                 self.disks.setItem(i, c, it)
-        self.disks.setMaximumHeight(46 + 36 * max(1, len(r.get("disks", []))))
+        self.disks.setMaximumHeight(46 + 40 * max(1, len(r.get("disks", []))))
         fill_checks(self.checks, [SimpleNamespace(**c) for c in r.get("preflight", [])])
 
 

@@ -17,7 +17,8 @@ from ..models import OSFamily, VMSpec, human
 from ..winopt import WinProfile, virtio_supported, windows_ostype
 from . import workers
 from .style import GREEN, MUTED, RED
-from .widgets import Banner, card, cell, checks_table, fill_checks, page_header, table
+from .icons import icon
+from .widgets import Banner, Stepper, badge, card, cell, checks_table, fill_checks, page_header, set_icon, subhead, table
 
 SUPPORTED_ROUTES = {("vmware", "proxmox"), ("esxssh", "proxmox"), ("vmware", "hyperv"), ("esxssh", "hyperv")}
 STEPS = ["Choose VM", "Destination", "Checks", "Migrate"]
@@ -60,31 +61,6 @@ def job_migrate(src_ep, dst_ep, vm, opt, events=None):
     return rep
 
 
-class StepBar(QWidget):
-    def __init__(self):
-        super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.dots = []
-        for i, s in enumerate(STEPS):
-            d = QLabel(f"{i + 1}  {s}")
-            d.setObjectName("stepdot")
-            self.dots.append(d)
-            lay.addWidget(d)
-            if i < len(STEPS) - 1:
-                sep = QLabel("—")
-                sep.setObjectName("muted")
-                lay.addWidget(sep)
-        lay.addStretch()
-
-    def set(self, idx):
-        for i, d in enumerate(self.dots):
-            d.setProperty("active", "true" if i == idx else "false")
-            d.setProperty("done", "true" if i < idx else "false")
-            d.style().unpolish(d)
-            d.style().polish(d)
-
-
 class MigratePage(QWidget):
     finished = Signal()
 
@@ -96,16 +72,19 @@ class MigratePage(QWidget):
         self.task = None
         self.running = False
 
-        self.steps = StepBar()
+        self.steps = Stepper(STEPS)
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_choose())
         self.stack.addWidget(self._build_dest())
         self.stack.addWidget(self._build_checks())
         self.stack.addWidget(self._build_run())
 
-        self.back = QPushButton("Back")
+        self.back = set_icon(QPushButton("Back"), "arrow-left")
         self.next = QPushButton("Next")
         self.next.setObjectName("primary")
+        self.next.setLayoutDirection(Qt.RightToLeft)  # icon after the text
+        for b in (self.back, self.next):
+            b.setCursor(Qt.PointingHandCursor)
         self.back.clicked.connect(self._back)
         self.next.clicked.connect(self._next)
         nav = QHBoxLayout()
@@ -114,8 +93,8 @@ class MigratePage(QWidget):
         nav.addWidget(self.next)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(32, 28, 32, 24)
-        lay.setSpacing(14)
+        lay.setContentsMargins(34, 28, 34, 24)
+        lay.setSpacing(16)
         lay.addWidget(page_header("Migrate a VM", "Ferry checks space on both sides first, copies the disks, then verifies every byte."))
         lay.addWidget(self.steps)
         lay.addWidget(self.stack, 1)
@@ -127,13 +106,18 @@ class MigratePage(QWidget):
         self.src_combo = QComboBox()
         self.src_combo.setMinimumWidth(260)
         self.src_combo.currentIndexChanged.connect(self._load_vms)
-        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn = set_icon(QPushButton("Refresh"), "refresh")
         self.refresh_btn.clicked.connect(self._load_vms)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search VMs…")
+        self.search.addAction(icon("search", "#97A3AF", 16), QLineEdit.LeadingPosition)
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(240)
         self.search.textChanged.connect(self._filter)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Source"))
+        src_lbl = QLabel("Source")
+        src_lbl.setObjectName("muted")
+        top.addWidget(src_lbl)
         top.addWidget(self.src_combo)
         top.addWidget(self.refresh_btn)
         top.addStretch()
@@ -192,11 +176,11 @@ class MigratePage(QWidget):
         t.setRowCount(0)
         for i, vm in enumerate(self.vms):
             t.insertRow(i)
-            state_col = GREEN if vm.power_state == "on" else MUTED
             notes = "; ".join((["has snapshots"] if vm.has_snapshots else []) + vm.warnings)
-            vals = [cell(vm.name, data=i, bold=True), cell(vm.power_state, state_col), cell(vm.cpus),
+            vals = [cell(vm.name, data=i, bold=True), badge("running" if vm.power_state == "on" else ("off" if vm.power_state == "off" else vm.power_state),
+                          "ok" if vm.power_state == "on" else "muted"), cell(vm.cpus),
                     cell(human(vm.memory_mb * 1024**2)), cell(vm.firmware.value.upper()), cell(len(vm.disks)),
-                    cell(human(vm.total_provisioned)), cell(human(vm.total_used)), cell(notes, RED if notes else None)]
+                    cell(human(vm.total_provisioned)), cell(human(vm.total_used)), (badge(notes, "warn") if notes else cell(""))]
             for c, it in enumerate(vals):
                 t.setItem(i, c, it)
         self._filter(self.search.text())
@@ -225,15 +209,18 @@ class MigratePage(QWidget):
         self.bridge_combo.setEditable(True)
         self.new_name = QLineEdit()
         self.disk_bus = QComboBox()
-        self.disk_bus.addItem("Automatic (SATA for Windows, SCSI for Linux, IDE for old OSes)", None)
+        self.disk_bus.addItem("Automatic (best for this guest)", None)
+        self.disk_bus.setItemData(0, "IDE for very old guests (Windows 2003/XP, RHEL 5), SATA for Windows, SCSI for Linux", Qt.ToolTipRole)
         for b in ("scsi", "sata", "ide"):
             self.disk_bus.addItem(b.upper(), b)
         self.nic_model = QComboBox()
-        self.nic_model.addItem("Automatic (e1000e for Windows, VirtIO for Linux, e1000 for old OSes)", None)
+        self.nic_model.addItem("Automatic (best for this guest)", None)
+        self.nic_model.setItemData(0, "e1000 for very old guests, e1000e for Windows, VirtIO for Linux", Qt.ToolTipRole)
         for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
             self.nic_model.addItem(n, n)
         self.disk_fmt = QComboBox()
-        self.disk_fmt.addItem("Automatic (qcow2 on NFS/file storage: snapshots work)", None)
+        self.disk_fmt.addItem("Automatic (qcow2 on NFS/file storage)", None)
+        self.disk_fmt.setItemData(0, "qcow2 on NFS and directory storage so snapshots work; the native format elsewhere", Qt.ToolTipRole)
         self.disk_fmt.addItem("raw (faster on NFS, but no snapshots)", "raw")
         self.hv_nic = QComboBox()
         self.hv_nic.addItem("Automatic (legacy adapter for old guests)", None)
@@ -249,6 +236,8 @@ class MigratePage(QWidget):
         self.dest_form = f1 = QFormLayout()
         f1.setVerticalSpacing(10)
         f1.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        f1.setRowWrapPolicy(QFormLayout.WrapAllRows)
+        f1.setVerticalSpacing(6)
         f1.addRow("Destination", self.dst_combo)
         f1.addRow("Node", self.node_combo)
         f1.addRow("Storage", self.storage_combo)
@@ -290,7 +279,7 @@ class MigratePage(QWidget):
             wl.addWidget(cb)
         wl.addWidget(self.win_note)
         self.win_on.toggled.connect(lambda on: [w.setEnabled(on) for w in (self.win_cpu, self.win_onboot, self.win_tpm, self.win_virtio)])
-        self.win_card = card(wbox, title="Windows on Proxmox")
+        self.win_card = card(wbox, title="Windows on Proxmox", icon_name="zap")
 
         self.keep_mac = QCheckBox("Keep the same MAC addresses")
         self.keep_mac.setChecked(True)
@@ -331,13 +320,15 @@ class MigratePage(QWidget):
         g = QGridLayout(w)
         g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(18)
+        g.setVerticalSpacing(14)
+        g.setContentsMargins(2, 2, 2, 12)  # room for the card shadows
         g.addWidget(self.dest_banner, 0, 0, 1, 2)
-        g.addWidget(card(left, title="Where to"), 1, 0, Qt.AlignTop)
+        g.addWidget(card(left, title="Where to", icon_name="server"), 1, 0, 1, 1, Qt.AlignTop)  # row/col span 1
         rc = QWidget()
         rcl = QVBoxLayout(rc)
         rcl.setContentsMargins(0, 0, 0, 0)
         rcl.setSpacing(14)
-        rcl.addWidget(card(right, title="Options"))
+        rcl.addWidget(card(right, title="Options", icon_name="shield"))
         rcl.addWidget(self.win_card)
         rcl.addStretch()
         g.addWidget(rc, 1, 1)
@@ -385,6 +376,12 @@ class MigratePage(QWidget):
                 + ("After migration, install the guest tools from the CD in Windows, then use 'Switch to VirtIO' on the "
                    "History page for full speed." if ok else
                    "VirtIO isn't offered for this Windows version (current drivers need Windows 10/11 or Server 2016+)."))
+        # hiding form rows doesn't tell the parents their size changed: without this the card keeps the
+        # height it had with every row visible
+        x = f.parentWidget()
+        while x is not None and x is not self:
+            x.updateGeometry()
+            x = x.parentWidget()
         f.labelForField(self.storage_combo).setText("Volume" if is_hv else "Storage")
         f.labelForField(self.bridge_combo).setText("Virtual switch" if is_hv else "Network bridge")
         self.keep_staging.setVisible(is_px)
@@ -480,7 +477,7 @@ class MigratePage(QWidget):
         self.summary.setWordWrap(True)
         self.check_banner = Banner()
         self.check_table = checks_table()
-        self.recheck = QPushButton("Run checks again")
+        self.recheck = set_icon(QPushButton("Run checks again"), "refresh")
         self.recheck.clicked.connect(self._run_checks)
         w = QWidget()
         lay = QVBoxLayout(w)
@@ -493,7 +490,7 @@ class MigratePage(QWidget):
         row.addWidget(self.recheck)
         lay.addLayout(row)
         self.checks_passed = False
-        return card(w, title="Pre-flight checks")
+        return card(w, title="Pre-flight checks", icon_name="shield")
 
     def _run_checks(self):
         self.checks_passed = False
@@ -517,13 +514,15 @@ class MigratePage(QWidget):
             self.check_banner.show_msg("ok", "All checks passed. Ready to migrate.")
         else:
             n = sum(1 for c in pf.checks if c.status == "fail")
-            self.check_banner.show_msg("fail", f"{n} check(s) failed. Fix the ✘ items, then run the checks again.")
+            self.check_banner.show_msg("fail", f"{n} check(s) failed. Fix the items marked in red, then run the checks again.")
         self._update_nav()
 
     # ============================ step 4: run ============================
     def _build_run(self):
         self.stage_lbl = QLabel("Ready")
         self.stage_lbl.setObjectName("sectiontitle")
+        self.pct_lbl = QLabel("")
+        self.pct_lbl.setObjectName("bigstat")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar_lbl = QLabel("")
@@ -532,10 +531,12 @@ class MigratePage(QWidget):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(5000)
+        self.log.setObjectName("log")
         self.result_table = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.result_table.hide()
         self.cancel_btn = QPushButton("Cancel migration")
         self.cancel_btn.setObjectName("danger")
+        set_icon(self.cancel_btn, "stop")
         self.cancel_btn.clicked.connect(self._cancel)
         row = QHBoxLayout()
         row.addStretch()
@@ -544,14 +545,20 @@ class MigratePage(QWidget):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.stage_lbl)
+        head = QHBoxLayout()
+        hc = QVBoxLayout()
+        hc.setSpacing(2)
+        hc.addWidget(subhead("Now"))
+        hc.addWidget(self.stage_lbl)
+        head.addLayout(hc, 1)
+        head.addWidget(self.pct_lbl, 0, Qt.AlignBottom)
+        lay.addLayout(head)
         lay.addWidget(self.bar)
         lay.addWidget(self.bar_lbl)
         lay.addWidget(self.run_banner)
         lay.addWidget(self.result_table)
-        lbl = QLabel("Activity")
-        lbl.setObjectName("muted")
-        lay.addWidget(lbl)
+        lay.addSpacing(4)
+        lay.addWidget(subhead("Activity"))
         lay.addWidget(self.log, 1)
         lay.addLayout(row)
         return card(w)
@@ -620,6 +627,7 @@ class MigratePage(QWidget):
         if not text.startswith("Copying"):
             self.bar.setRange(0, 0)  # busy indicator for steps without byte progress
             self.bar_lbl.setText("")
+            self.pct_lbl.setText("")
 
     def _progress(self, label, done, total):
         self.bar.setRange(0, 1000)
@@ -634,6 +642,7 @@ class MigratePage(QWidget):
         eta = f" · about {int((total - done) / rate / 60) + 1} min left" if rate > 0 and done < total else ""
         spd = f" · {human(rate)}/s" if rate > 0 else ""
         self.bar_lbl.setText(f"{label}: {human(done)} of {human(total)}{spd}{eta}")
+        self.pct_lbl.setText(f"{int(100 * done / total) if total else 0}%")
 
     def _cancel(self):
         if self.task and QMessageBox.question(self, "Cancel", "Stop the migration? The half-built VM will be removed.") == QMessageBox.Yes:
@@ -655,6 +664,9 @@ class MigratePage(QWidget):
         if rep.result == "success":
             self.bar.setValue(1000)
             self.stage_lbl.setText("Done")
+            self.pct_lbl.setText("100%")
+            total = sum(d.size for d in rep.disks)
+            self.bar_lbl.setText(f"{len(rep.disks)} disk(s), {human(total)} copied and verified")
             where = f"VM {rep.vmid}" if isinstance(rep.vmid, int) else f"Hyper-V VM in {rep.vmid}"
             extra = (" Next: in Windows run virtio-win-guest-tools.exe from the CD drive, then use 'Switch to VirtIO' on the History page."
                      if rep.virtio == "prepared" else "")
@@ -665,7 +677,7 @@ class MigratePage(QWidget):
         else:
             self.stage_lbl.setText("Failed")
             self.run_banner.show_msg("fail", f"Migration failed: {rep.error}")
-        yn = lambda v: cell("—", MUTED) if v is None else (cell("✔ yes", GREEN) if v else cell("✘ NO", RED))  # noqa: E731
+        yn = lambda v: cell("—", MUTED) if v is None else (badge("yes", "ok") if v else badge("NO", "fail"))  # noqa: E731
         t = self.result_table
         t.setRowCount(0)
         for d in rep.disks:
@@ -675,7 +687,7 @@ class MigratePage(QWidget):
                                     yn(d.checksum_match), yn(d.compare_identical), cell(f"{d.seconds:.0f} s")]):
                 t.setItem(r, c, it)
         t.setVisible(bool(rep.disks))
-        t.setMaximumHeight(46 + 36 * len(rep.disks))
+        t.setMaximumHeight(46 + 40 * len(rep.disks))
         self._log(f"Report saved: {rep.path}")
         self.finished.emit()
         self._update_nav()
@@ -708,6 +720,8 @@ class MigratePage(QWidget):
         self.back.setVisible(i > 0)
         self.back.setEnabled(not self.running)
         self.next.setVisible(True)
+        set_icon(self.next, {0: "arrow-right", 1: "shield", 2: "play", 3: "plus"}.get(i, "arrow-right"))
+        self.next.setLayoutDirection(Qt.RightToLeft if i in (0,) else Qt.LeftToRight)
         if i == 0:
             self.next.setText("Next")
             self.next.setEnabled(self.spec is not None)
@@ -719,6 +733,7 @@ class MigratePage(QWidget):
             self.next.setEnabled(self.checks_passed)
         else:
             self.next.setText("New migration")
+            self.next.setEnabled(True)
             self.next.setVisible(not self.running)
             self.back.setVisible(not self.running)
 
