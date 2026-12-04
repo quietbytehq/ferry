@@ -12,6 +12,7 @@ from .. import config as cfg
 from ..connectors import connect
 from . import workers
 from .style import GREEN, MUTED, RED
+from .widgets import plain_tip
 from .widgets import Banner, EmptyState, badge, card, cell, icon_cell, page_header, set_icon, table
 
 
@@ -447,7 +448,7 @@ class ConnectionsPage(QWidget):
         if r >= 0:
             tone = {GREEN: "ok", RED: "fail"}.get(color, "muted")
             it = badge(text, tone)
-            it.setToolTip(text)
+            it.setToolTip(plain_tip(text))
             self.table.setItem(r, 4, it)
 
     # ---- actions -----------------------------------------------------------------

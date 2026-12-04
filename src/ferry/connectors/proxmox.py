@@ -234,12 +234,45 @@ class ProxmoxConnector(Connector):
         """qcow2 on file storages (NFS, dir, CIFS) so snapshots work; raw on block storages."""
         return "qcow2" if self.storage_type(storage) in ("dir", "nfs", "cifs", "glusterfs", "cephfs") else "raw"
 
-    def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw", ev=None) -> str:
-        """Import a raw file into storage; returns the new volume id. Cancel stops it."""
+    def storage_kind(self, storage: str) -> str:
+        """The storage type (lvmthin, zfspool, nfs, dir…)."""
+        try:
+            return str(self.api.storage(storage).get().get("type", ""))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def alloc_volume(self, vmid: int, storage: str, size_bytes: int, fmt: str = "raw") -> str:
+        """Create an empty volume owned by the VM; returns its volume id. Size is rounded up to whole KiB."""
+        content = self.api.nodes(self.node).storage(storage).content
+        taken = {str(c.get("volid", "")).split(":", 1)[-1].split("/")[-1] for c in content.get(vmid=vmid)}
+        n = 0
+        while f"vm-{vmid}-disk-{n}" in taken:
+            n += 1
+        kib = -(-int(size_bytes) // 1024)   # the API takes plain kilobytes (pattern \d+[MG]?; a "K" suffix is rejected)
+        return str(content.post(vmid=vmid, filename=f"vm-{vmid}-disk-{n}", size=str(kib), format=fmt))
+
+    def thin_zeroing(self, storage: str) -> bool:
+        """Do unwritten blocks of a new volume read as zeros? LVM-thin pools only guarantee it with zeroing
+        on (the default); unknown counts as no, so Ferry then writes every block."""
+        try:
+            cfg = self.api.storage(storage).get()
+            if cfg.get("type") != "lvmthin":
+                return True
+            lv = shlex.quote(f"{cfg['vgname']}/{cfg['thinpool']}")
+            r = self.ssh.run(f"lvs --noheadings -o zero {lv}", check=False, timeout=30)
+            return r.code == 0 and r.stdout.strip() == "zero"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def import_disk(self, vmid: int, src_file: str, storage: str, fmt: str = "raw", ev=None, alongside: str | None = None) -> str:
+        """Import a raw file into storage; returns the new volume id. Cancel stops it.
+        `alongside`: a command run in parallel with the import (e.g. checksumming the same file)."""
         q, st = shlex.quote(src_file), shlex.quote(storage)
         before = self._unused(vmid)
-        res = self.ssh.run_cancellable(f"qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || "
-                                       f"qm importdisk {vmid} {q} {st} --format {fmt}", ev)
+        imp = f"{{ qm disk import {vmid} {q} {st} --format {fmt} 2>&1 || qm importdisk {vmid} {q} {st} --format {fmt}; }}"
+        if alongside:
+            imp = f"{{ {alongside}; }} & bg=$!; {imp}; rc=$?; wait $bg; exit $rc"  # the caller checks the side result
+        res = self.ssh.run_cancellable(imp, ev)
         vol = parse_import_output(res.stdout)
         if vol:
             return vol

@@ -109,6 +109,10 @@ class VMwareConnector(Connector):
         hw = cfg.hardware
         dc = self._datacenter_of(vm)
         warnings: list[str] = []
+        try:
+            host_name = vm.runtime.host.name if vm.runtime.host else ""
+        except Exception:  # noqa: BLE001  (no permission on the host object)
+            host_name = ""
 
         # per-file usage from the VM's layout, to know real (thin) usage
         file_sizes: dict[str, int] = {}
@@ -150,7 +154,8 @@ class VMwareConnector(Connector):
                         source_path=path,
                         thin=bool(getattr(b, "thinProvisioned", False)),
                         controller=ctrl_kind,
-                        extra={"datastore": ds, "descriptor": rel, "flat": flat, "datacenter": dc},
+                        extra={"datastore": ds, "descriptor": rel, "flat": flat, "datacenter": dc,
+                               "host": host_name},
                     )
                 )
             elif isinstance(dev, vim.vm.device.VirtualEthernetCard):
@@ -198,6 +203,24 @@ class VMwareConnector(Connector):
             f"https://{self.ep.host}:{self.ep.port or 443}/folder/{quote(disk.extra['flat'])}"
             f"?dcPath={quote(dc)}&dsName={quote(ds)}"
         )
+
+    def direct_read(self, disk: Disk) -> dict | None:
+        """Read a disk straight from the ESXi host that holds it, instead of through vCenter's relay.
+
+        vCenter issues a one-time ticket for the host's own file service (the same mechanism the vSphere
+        datastore browser uses), so no ESXi password is needed. Returns the URL, the cookie that carries
+        the ticket and the SHA-1 thumbprint vCenter reports for the host's certificate, or None when the
+        connection is not a vCenter or the host is unknown.
+        """
+        host = disk.extra.get("host")
+        if not self.is_vcenter or not host:
+            return None
+        url = (f"https://{host}/folder/{quote(disk.extra['flat'])}"
+               f"?dcPath=ha-datacenter&dsName={quote(disk.extra['datastore'])}")
+        spec = vim.SessionManager.HttpServiceRequestSpec(method="httpGet", url=url)
+        t = self.content.sessionManager.AcquireGenericServiceTicket(spec=spec)
+        return {"url": url, "host": host, "cookie": f"vmware_cgi_ticket={t.id}",
+                "thumbprint": (t.sslThumbprint or "").upper()}
 
     @contextmanager
     def open_stream(self, disk: Disk):

@@ -34,6 +34,8 @@ from .vhd import footer
 from .winopt import WinProfile, describe as win_describe, disk_opts, prepare_virtio, virtio_supported, vm_params, windows_ostype
 
 THIN_TYPES = {"lvmthin", "zfspool", "rbd", "dir", "nfs", "cifs"}
+# storages whose new volumes read as zeros: Ferry streams raw disks straight into them, no staging copy
+STREAM_TYPES = {"lvmthin", "zfspool"}
 from .paths import ferry_key, popen_kwargs, reports_dir
 
 REPORT_DIR = reports_dir()
@@ -62,6 +64,9 @@ class Options:
     disk_format: str | None = None    # Proxmox file storages: None = qcow2 (snapshots), or "raw" (faster)
     win: WinProfile | None = None     # Windows performance profile (Proxmox)
     keep_partial: bool = True         # if a disk fails, keep the finished disks so the migration can be resumed
+    direct_esxi: bool = True          # vCenter source: read disks straight from the ESXi host (vCenter ticket)
+    fast_verify: bool = False         # only the checksum taken while copying + size; skip the read-back passes
+    limit_mbps: int = 0               # cap the copy at this many MB/s (0 = no limit)
     resume: dict | None = None        # set by Resume: {"vmid": <id or Hyper-V folder>, "done": {"0": {...}}}
 
     def win_on(self, spec: VMSpec) -> bool:
@@ -114,6 +119,8 @@ class DiskResult:
     seconds: float = 0.0
     index: int = 0
     verified: bool = False
+    slot: str = ""                          # Proxmox: where the disk is attached (scsi0, ide0…)
+    route: str = ""                         # how the data travelled, e.g. "direct from ESXi 172.16.0.60"
 
 
 @dataclass
@@ -244,8 +251,10 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
         pf.add(Check("Destination storage", FAIL, f"{pool.name} ({pool.kind}) is not active on {dst.node} — is the NAS reachable/mounted?"))
         return
     fmt = _fmt(dst, opt)
+    stream = fmt == "raw" and not opt.keep_staging and pool.kind in STREAM_TYPES
     pf.add(Check("Destination storage", OK, f"{pool.name} ({pool.kind}{', shared' if pool.shared else ''}) active, "
-                                            f"{human(int(st.get('avail', pool.free_bytes)))} free; disks stored as {fmt}"))
+                                            f"{human(int(st.get('avail', pool.free_bytes)))} free; disks stored as {fmt}"
+                                            + ("; copied straight into it (no staging copy)" if stream else "")))
 
     staging_free, err = _safe("SSH to Proxmox node", lambda: dst.ssh.free_bytes(dst.staging_dir),
                               "edit the Proxmox connection and click 'Set up SSH key'")
@@ -253,7 +262,7 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
         pf.add(err)
         return
     sd = shlex.quote(dst.staging_dir)
-    dst.ssh.run(f"rm -f {sd}/.ferry-curl-* {sd}/*.fifo", check=False)  # leftovers from an interrupted run
+    dst.ssh.run(f"rm -f {sd}/.ferry-curl-* {sd}/.ferry-cert-* {sd}/*.fifo", check=False)  # leftovers from an interrupted run
     stale = dst.ssh.run(f"find {sd} -maxdepth 1 -name '*-disk*.raw' -mmin +720 -printf '%s %f\\n' 2>/dev/null",
                         check=False).stdout.split("\n")
     stale = [ln.split(" ", 1) for ln in stale if ln.strip()]
@@ -270,7 +279,20 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
     pf.add(*space_checks(_remaining(spec, opt), SpaceInputs(
         target_free=int(st.get("avail", pool.free_bytes)), staging_free=staging_free, same_filesystem=same_fs,
         keep_staging=opt.keep_staging, margin=opt.margin, thin_target=pool.kind in THIN_TYPES, use_used_size=opt.use_used_size,
+        no_staging=stream,
     )))
+    if src.platform == "vmware" and getattr(src, "is_vcenter", False):
+        hosts = sorted({h for d in spec.disks if re.fullmatch(r"[A-Za-z0-9.:-]+", h := str(d.extra.get("host", "")))})
+        if opt.direct_esxi and hosts:
+            closed = [h for h in hosts
+                      if dst.ssh.run(f"timeout 5 bash -c '</dev/tcp/{h}/443'", check=False).code != 0]
+            pf.add(Check("Copy route", WARN if closed else OK,
+                         f"{dst.node} can't reach ESXi {', '.join(closed)} on port 443: copying through vCenter (slower)"
+                         if closed else f"straight from ESXi {', '.join(hosts)} (vCenter ticket), not through vCenter"))
+        else:
+            pf.add(Check("Copy route", OK, f"through vCenter {src.ep.host}"))
+    if opt.fast_verify:
+        pf.add(Check("Verification", WARN, "fast: SHA-256 while copying and size only; the stored disk is not read back"))
 
     name = final_name(spec.name, opt.new_name, "proxmox")
     asked = opt.new_name or spec.name
@@ -483,8 +505,15 @@ def run(src, dst, vm_name: str, opt: Options, ev: Events | None = None) -> Repor
 def _cleanup_failed_disk(dst, rep, opt):
     """Keep finished disks, remove only the leftovers of the disk that failed."""
     try:
-        if dst.platform == "proxmox" and not opt.keep_staging:
-            dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{int(rep.vmid)}-disk*.raw", check=False)
+        if dst.platform == "proxmox":
+            vmid = int(rep.vmid)
+            if not opt.keep_staging:
+                dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{vmid}-disk*", check=False)
+            for d in rep.disks:  # a volume Ferry was streaming into when it failed: detach and free it
+                if not d.verified and d.volume and d.slot:
+                    sl, vol = shlex.quote(d.slot), shlex.quote(d.volume)
+                    dst.ssh.run(f"qm disk unlink {vmid} --idlist {sl} --force 1 2>/dev/null || "
+                                f"qm unlink {vmid} --idlist {sl} --force 1 2>/dev/null || pvesm free {vol}", check=False)
         elif dst.platform == "hyperv":
             for d in rep.disks:
                 if not d.verified and d.volume:
@@ -502,7 +531,7 @@ def _rollback(dst, spec, opt, rep):
             time.sleep(5)
         dst.api.nodes(dst.node).qemu(vmid).delete(purge=1, **{"destroy-unreferenced-disks": 1})
         if not opt.keep_staging:
-            dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{vmid}-disk*.raw", check=False)
+            dst.ssh.run(f"rm -f {shlex.quote(dst.staging_dir)}/{vmid}-disk*", check=False)
     else:
         dst.remove_vm(spec.name)
         dst.remove_tree(str(rep.vmid))  # for Hyper-V, vmid holds the VM folder Ferry created
@@ -521,45 +550,84 @@ def _curl_config(user: str, password: str) -> str:
     return f'user = "{esc(user)}:{esc(password)}"\n'
 
 
-def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Events) -> None:
-    """VMware API source: the Proxmox node downloads the flat VMDK itself."""
+def _host_pin(dst, host: str, thumbprint: str) -> str:
+    """The curl --pinnedpubkey value for an ESXi host, after checking its certificate against the SHA-1
+    thumbprint vCenter reports for it (vCenter is already trusted, so it vouches for the host)."""
+    q = shlex.quote(f"{host}:443")
+    tmp = shlex.quote(f"{dst.staging_dir}/.ferry-cert-{int(time.time() * 1000)}")
+    r = dst.ssh.run(
+        f"umask 077; echo | timeout 20 openssl s_client -connect {q} -cipher 'DEFAULT:@SECLEVEL=0' 2>/dev/null "
+        f"| openssl x509 -outform DER > {tmp} && openssl x509 -inform DER -in {tmp} -noout -fingerprint -sha1 && "
+        f"openssl x509 -inform DER -in {tmp} -pubkey -noout | openssl pkey -pubin -outform DER "
+        f"| openssl dgst -sha256 -binary | base64; rc=$?; rm -f {tmp}; exit $rc", check=False, timeout=60)
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    fp = next((ln.split("=", 1)[1].upper() for ln in lines if "fingerprint=" in ln.lower()), "")
+    pin = next((ln for ln in lines if "=" not in ln[:-2] and len(ln) == 44), "")
+    if r.code != 0 or not fp or not pin:
+        raise RuntimeError(f"could not read the certificate of {host}:443 from the node")
+    if not thumbprint:
+        raise RuntimeError(f"vCenter reported no certificate thumbprint for {host}, so the host can't be verified")
+    if fp != thumbprint.upper():
+        raise RuntimeError(f"{host}'s certificate ({fp[:23]}…) is not the one vCenter reports ({thumbprint[:23]}…)")
+    return f"sha256//{pin}"
+
+
+def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Events, *, work: str,
+               direct: dict | None = None, limit_mbps: int = 0, sparse: bool = True) -> int:
+    """VMware API source: the Proxmox node downloads the flat VMDK itself, into a staging file or straight into
+    the target volume (a block device). `direct` reads from the ESXi host with a vCenter ticket instead of
+    through vCenter. Writes the SHA-256 of the stream to `work`.sha256; returns the number of bytes received.
+
+    The login (or ticket) reaches curl on its standard input over the SSH channel: it is never written to the
+    node's disk and never shows in its process list."""
     ssh = dst.ssh
-    cfg = f"{dst.staging_dir}/.ferry-curl-{int(time.time())}"
-    ssh.write_file(cfg, _curl_config(src.ep.user, src.ep.password()))
-    tls = "--tlsv1.0 --ciphers 'DEFAULT:@SECLEVEL=0' " if src.ep.legacy_tls else ""
-    if getattr(src, "spki", None):
-        tls += f"--pinnedpubkey {shlex.quote(src.spki)} "  # the node only talks to the certificate the user approved
-    fifo, sumfile = shlex.quote(target + ".fifo"), shlex.quote(target + ".sha256")
-    # the SHA-256 of exactly what came over the wire, computed alongside the write
-    inner = (f"set -o pipefail; umask 077; rm -f {fifo}; mkfifo {fifo}; sha256sum < {fifo} > {sumfile} & h=$!; "
-             f"curl -sS --fail -k {tls}-K {shlex.quote(cfg)} {shlex.quote(url)} "
-             f"| tee {fifo} | dd of={shlex.quote(target)} bs=4M iflag=fullblock conv=sparse status=none; rc=$?; "
-             f"wait $h; rm -f {fifo}; exit $rc")
+    esc = lambda v: v.replace("\\", "\\\\").replace('"', '\\"')  # noqa: E731
+    if direct:
+        secret = f'header = "Cookie: {esc(direct["cookie"])}"\n'
+        tls = f"--pinnedpubkey {shlex.quote(direct['pin'])} "
+    else:
+        secret = _curl_config(src.ep.user, src.ep.password())
+        tls = "--tlsv1.0 --ciphers 'DEFAULT:@SECLEVEL=0' " if src.ep.legacy_tls else ""
+        if getattr(src, "spki", None):
+            tls += f"--pinnedpubkey {shlex.quote(src.spki)} "  # the node only talks to the certificate the user approved
+    if limit_mbps:
+        tls += f"--limit-rate {int(limit_mbps)}M "
+    fifo, sumfile, pidf = shlex.quote(work + ".fifo"), shlex.quote(work + ".sha256"), shlex.quote(work + ".pid")
+    prog, errf = shlex.quote(work + ".progress"), shlex.quote(work + ".err")
+    inner = (f"set -o pipefail; umask 077; echo $$ > {pidf}; rm -f {fifo} {sumfile}; mkfifo {fifo}; "
+             f"sha256sum < {fifo} > {sumfile} & h=$!; "
+             f"curl -sS --fail -k {tls}-K - -w '%{{stderr}}FERRYSIZE=%{{size_download}}\\n' {shlex.quote(url)} 2> {errf} "
+             f"| tee {fifo} | dd of={shlex.quote(target)} bs=4M iflag=fullblock {'conv=sparse ' if sparse else ''}status=progress 2> {prog}; "
+             f"rc=$?; wait $h; rm -f {fifo}; exit $rc")
     try:
-        chan = ssh.start(f"bash -c {shlex.quote(inner)}")
+        # setsid: its own process group, so Cancel can stop curl, tee, dd and sha256sum together
+        chan = ssh.start(f"setsid -w bash -c {shlex.quote(inner)}", stdin_data=secret)
         ev.progress(label, 0, size)
         while not chan.exit_status_ready():
             if ev.is_cancelled():
+                ssh.run(f"p=$(cat {pidf} 2>/dev/null); case \"$p\" in ''|*[!0-9]*) ;; *) kill -TERM -- -\"$p\";; esac", check=False)
                 chan.close()
-                ssh.run(f"pkill -f {shlex.quote(target)}", check=False)
                 raise Cancelled("Cancelled by user")
             time.sleep(2)
-            r = ssh.run(f"stat -c %s {shlex.quote(target)} 2>/dev/null || echo 0", check=False)
+            r = ssh.run(f"tr '\\r' '\\n' < {prog} 2>/dev/null | grep -o '^[0-9]\\+' | tail -1", check=False)
             ev.progress(label, int(r.stdout.strip() or 0), size)
         code = chan.recv_exit_status()
-        out = b""
-        while chan.recv_ready():
-            out += chan.recv(65536)
         if code != 0:
-            raise RuntimeError(f"Download of {label} failed ({code}): {out.decode(errors='replace')[-500:]}")
+            err = ssh.run(f"grep -v FERRYSIZE {errf} 2>/dev/null | tail -2; tr '\\r' '\\n' < {prog} 2>/dev/null "
+                          f"| grep -v '^[0-9]' | tail -2", check=False).stdout.strip()
+            raise RuntimeError(f"Download of {label} failed ({code}): {err[-500:] or 'no error text'}")
+        m = re.search(r"FERRYSIZE=(\d+)", ssh.run(f"grep -o 'FERRYSIZE=[0-9]*' {errf} | tail -1", check=False).stdout)
+        if not m:
+            raise RuntimeError(f"Download of {label}: the node did not report how many bytes it received")
         ev.progress(label, size, size)
+        return int(m.group(1))
     finally:
-        ssh.run(f"rm -f {shlex.quote(cfg)}", check=False)
+        ssh.run(f"rm -f {fifo} {pidf} {prog} {errf}", check=False)
 
 
-def _relay_to_node(src, dst, disk, target: str, label: str, ev: Events) -> str:
+def _relay_to_node(src, dst, disk, target: str, label: str, ev: Events, sparse: bool = True) -> str:
     key = dst.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
-    sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, key, dst.ep.ssh_port)
+    sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, key, dst.ep.ssh_port, sparse=sparse)
     try:
         with src.open_stream(disk) as stream:
             digest = relay(stream, sink.write, disk.capacity_bytes, label, ev)
@@ -606,6 +674,7 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
             ev.log(f"Windows profile applied: {win_describe(spec, opt.win, opt.storage)}", "ok")
     fmt = _fmt(dst, opt)
     bus = opt.bus_for(spec)
+    stream = fmt == "raw" and not opt.keep_staging and dst.storage_kind(opt.storage) in STREAM_TYPES
     first = None
     for i, disk in enumerate(spec.disks):
         ev.check_cancel()
@@ -614,64 +683,106 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
             first = first or f"{bus}{i}"
             continue
         n = f"{disk.label} ({i + 1} of {len(spec.disks)})"
+        cap = disk.capacity_bytes
         t0 = time.time()
-        dr = DiskResult(disk.label, disk.capacity_bytes, index=i)
+        dr = DiskResult(disk.label, cap, index=i)
         rep.disks.append(dr)
-        staged = f"{dst.staging_dir}/{vmid}-disk{i}.raw"
-        ev.stage(f"Copying {n}")
+        work = f"{dst.staging_dir}/{vmid}-disk{i}"
+        slot = f"{bus}{i}"
+        if stream:
+            # straight into a fresh thin volume, attached right away so a rollback removes it with the VM
+            ev.stage(f"Creating a {human(cap)} volume for {disk.label} on {opt.storage}")
+            dr.volume = dst.alloc_volume(vmid, opt.storage, cap)
+            dr.slot = slot
+            dst.attach_disk(vmid, slot, dr.volume + (disk_opts(bus) if win else ""))
+            target = dst.volume_path(dr.volume)
+            qt = shlex.quote(target)
+            wait = (f"for i in 1 2 3 4 5 6 7 8 9 10; do test -b {qt} && exit 0; "
+                    f"[ $i = 3 ] && lvchange -ay -K {qt} 2>/dev/null; sleep 1; done; exit 1")
+            if not target.startswith("/dev/") or dst.ssh.run(wait, check=False, timeout=60).code != 0:
+                raise RuntimeError(f"{dr.volume} has no block device on {dst.node} ({target})")
+            # skipping zero blocks is only right when the new volume already reads as zeros
+            sparse = dst.thin_zeroing(opt.storage)
+            if not sparse:
+                ev.log(f"{opt.storage}: the thin pool doesn't zero new blocks, so every block is written", "warn")
+        else:
+            target = work + ".raw"
+            sparse = True
+        ev.stage(f"Copying {n}" + (f" straight into {opt.storage}" if stream else ""))
+        tc = time.time()
         if src.platform == "vmware":
-            _node_pull(src, dst, src.disk_url(disk), staged, disk.capacity_bytes, disk.label, ev)
-            q = shlex.quote(staged + ".sha256")
+            got, dr.route = _pull_vmware(src, dst, disk, target, work, stream, opt, ev, sparse)
+            q = shlex.quote(work + ".sha256")
             words = dst.ssh.run(f"cat {q} 2>/dev/null; rm -f {q}", check=False).stdout.split()
             dr.sha256 = words[0] if words else ""
             if not dr.sha256:
                 raise RuntimeError(f"{disk.label}: the node did not record a SHA-256 of the download")
         else:
-            dr.sha256 = _relay_to_node(src, dst, disk, staged, disk.label, ev)
-        ev.log(f"{disk.label}: copy finished")
+            dr.route = f"relayed from {src.ep.host} through this computer"
+            dr.sha256 = _relay_to_node(src, dst, disk, target, disk.label, ev, sparse)
+            got = cap if stream else int(dst.ssh.run(f"stat -c %s {shlex.quote(target)}").stdout.strip())
+        ev.log(f"{disk.label}: copied {human(cap)} in {_dur(time.time() - tc)} ({_rate(cap, time.time() - tc)}), {dr.route}")
 
-        dr.downloaded_bytes = int(dst.ssh.run(f"stat -c %s {shlex.quote(staged)}").stdout.strip())
-        dr.size_match = dr.downloaded_bytes == disk.capacity_bytes
+        dr.downloaded_bytes = got
+        dr.size_match = got == cap
         if not dr.size_match:
-            raise RuntimeError(f"{disk.label}: got {dr.downloaded_bytes} bytes, expected {disk.capacity_bytes}")
+            raise RuntimeError(f"{disk.label}: got {got} bytes, expected {cap}")
 
-        if dr.sha256:
-            ev.stage(f"Verifying {n}: SHA-256 of the copy on the node")
-            got = _hash_of(dst.ssh.run_cancellable(f"sha256sum {shlex.quote(staged)}", ev), f"SHA-256 of {disk.label} on the node")
-            dr.checksum_match = got == dr.sha256
-            if not dr.checksum_match:
-                raise RuntimeError(f"{disk.label}: SHA-256 mismatch (received {dr.sha256[:16]}…, stored {got[:16]}…)")
-            ev.log(f"{disk.label}: SHA-256 of the stored copy matches what was received", "ok")
         if opt.checksum and src.platform == "vmware":
             ev.stage(f"Checksumming {n} on the ESXi host")
             tool, src_hash = _source_checksum_vmware(src, disk)
-            got = dr.sha256 if tool == "sha256sum" and dr.sha256 else \
-                _hash_of(dst.ssh.run_cancellable(f"{tool} {shlex.quote(staged)}", ev), f"{tool} of {disk.label} on the node")
-            dr.checksum_match = src_hash == got
-            if not dr.checksum_match:
-                raise RuntimeError(f"{disk.label}: {tool} mismatch (source {src_hash}, destination {got})")
+            got_h = dr.sha256 if tool == "sha256sum" else _hash_of(
+                dst.ssh.run_cancellable(f"head -c {cap} {shlex.quote(target)} | {tool}", ev), f"{tool} of {disk.label}")
+            if src_hash != got_h:
+                raise RuntimeError(f"{disk.label}: {tool} mismatch (source {src_hash}, destination {got_h})")
             ev.log(f"{disk.label}: {tool} matches the disk on the ESXi host", "ok")
 
         ev.check_cancel()
-        ev.stage(f"Importing {n} into {opt.storage} as {fmt}")
-        dr.volume = dst.import_disk(vmid, staged, opt.storage, fmt, ev)
-        slot = f"{bus}{i}"
-        dst.attach_disk(vmid, slot, dr.volume + (disk_opts(bus) if win else ""))
+        if stream:
+            if opt.fast_verify:
+                ev.log(f"{disk.label}: fast verify: SHA-256 taken while copying, size checked; no read-back", "warn")
+            else:
+                ev.stage(f"Verifying {n}: reading the volume back")
+                tv = time.time()
+                back = _hash_of(dst.ssh.run_cancellable(f"head -c {cap} {shlex.quote(target)} | sha256sum", ev),
+                                f"SHA-256 of {dr.volume}")
+                dr.checksum_match = dr.compare_identical = back == dr.sha256
+                if not dr.checksum_match:
+                    raise RuntimeError(f"{disk.label}: the volume differs from what was received "
+                                       f"(received {dr.sha256[:16]}…, volume {back[:16]}…)")
+                ev.log(f"{disk.label}: volume matches what was received, SHA-256 ({_dur(time.time() - tv)})", "ok")
+        else:
+            ev.stage(f"Importing {n} into {opt.storage} as {fmt}" + ("" if opt.fast_verify else ", checksumming the copy alongside"))
+            ti = time.time()
+            vfile = shlex.quote(work + ".verify")
+            dr.volume = dst.import_disk(vmid, target, opt.storage, fmt, ev,
+                                        alongside=None if opt.fast_verify else f"sha256sum {shlex.quote(target)} > {vfile}")
+            dr.slot = slot
+            dst.attach_disk(vmid, slot, dr.volume + (disk_opts(bus) if win else ""))
+            ev.log(f"{disk.label}: imported as {dr.volume} in {_dur(time.time() - ti)}, attached as {slot}")
+            if opt.fast_verify:
+                ev.log(f"{disk.label}: fast verify: SHA-256 taken while copying, size checked; no read-back", "warn")
+            else:
+                got_h = _hash_of(dst.ssh.run(f"cat {vfile}; rm -f {vfile}", check=False), f"SHA-256 of the copy of {disk.label}")
+                dr.checksum_match = got_h == dr.sha256
+                if not dr.checksum_match:
+                    raise RuntimeError(f"{disk.label}: SHA-256 mismatch (received {dr.sha256[:16]}…, stored {got_h[:16]}…)")
+                ev.log(f"{disk.label}: SHA-256 of the stored copy matches what was received", "ok")
+                ev.stage(f"Verifying {n} block by block after import")
+                tv = time.time()
+                vol_path = dst.volume_path(dr.volume)
+                cmp = dst.ssh.run_cancellable(f"qemu-img compare -f raw -F {fmt} {shlex.quote(target)} {shlex.quote(vol_path)}",
+                                              ev, check=False)
+                dr.compare_identical = cmp.code == 0
+                if cmp.code != 0:
+                    raise RuntimeError(f"{disk.label}: qemu-img compare reported a difference or error: {cmp.stdout or cmp.stderr}")
+                ev.log(f"{disk.label}: imported disk is identical to the copy ({_dur(time.time() - tv)})", "ok")
+            if not opt.keep_staging:
+                dst.ssh.run(f"rm -f {shlex.quote(target)}", check=False)
         first = first or slot
-        ev.log(f"{disk.label}: imported as {dr.volume}, attached as {slot}")
-
-        ev.stage(f"Verifying {n} block by block after import")
-        target = dst.volume_path(dr.volume)
-        cmp = dst.ssh.run_cancellable(f"qemu-img compare -f raw -F {fmt} {shlex.quote(staged)} {shlex.quote(target)}",
-                                      ev, check=False)
-        dr.compare_identical = cmp.code == 0
-        if cmp.code != 0:
-            raise RuntimeError(f"{disk.label}: qemu-img compare reported a difference or error: {cmp.stdout or cmp.stderr}")
-        ev.log(f"{disk.label}: imported disk is identical to the copy", "ok")
-        if not opt.keep_staging:
-            dst.ssh.run(f"rm -f {shlex.quote(staged)}", check=False)
         dr.seconds = round(time.time() - t0, 1)
         dr.verified = True
+        ev.log(f"{disk.label}: done in {_dur(dr.seconds)}", "ok")
     if first:
         dst.set_boot(vmid, first)
     if win and opt.win.prepare_virtio and virtio_supported(spec.guest_id) and "scsi30" not in dst.config(vmid):
@@ -682,6 +793,45 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
                "then use 'Switch to VirtIO' on the History page", "ok")
     if opt.boot_test:
         rep.boot = _boot_test_proxmox(dst, vmid, opt.boot_timeout, ev)
+
+
+def _dur(sec: float) -> str:
+    sec = int(round(sec))
+    return f"{sec // 60} min {sec % 60:02d} s" if sec >= 60 else f"{sec} s"
+
+
+def _rate(nbytes: int, sec: float) -> str:
+    return f"{nbytes / max(sec, 0.001) / 1e6:.0f} MB/s"
+
+
+def _pull_vmware(src, dst, disk, target: str, work: str, stream: bool, opt: Options, ev: Events,
+                 sparse: bool = True) -> tuple[int, str]:
+    """Copy one VMware disk onto the node: straight from the ESXi host when vCenter can issue a ticket and the node
+    reaches the host, otherwise through vCenter. Returns (bytes received, route description)."""
+    cap, label = disk.capacity_bytes, disk.label
+    direct = None
+    if opt.direct_esxi and getattr(src, "is_vcenter", False):
+        try:
+            direct = src.direct_read(disk)
+            if direct:
+                direct["pin"] = _host_pin(dst, direct["host"], direct["thumbprint"])
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"{label}: can't read straight from the ESXi host ({str(e)[:160]}); copying through vCenter", "warn")
+            direct = None
+    if direct:
+        ev.log(f"{label}: reading straight from ESXi host {direct['host']} (vCenter ticket, certificate checked)")
+        try:
+            got = _node_pull(src, dst, direct["url"], target, cap, label, ev, work=work, direct=direct,
+                             limit_mbps=opt.limit_mbps, sparse=sparse)
+            return got, f"direct from ESXi {direct['host']}"
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"{label}: direct read failed ({str(e)[:160]}); copying again through vCenter", "warn")
+            if stream:  # a half-written volume: empty it again, or else write every block, zeros included
+                sparse = sparse and dst.ssh.run(f"blkdiscard -f {shlex.quote(target)}", check=False, timeout=600).code == 0
+    got = _node_pull(src, dst, src.disk_url(disk), target, cap, label, ev, work=work, limit_mbps=opt.limit_mbps, sparse=sparse)
+    return got, f"through {'vCenter' if getattr(src, 'is_vcenter', False) else 'ESXi'} {src.ep.host}"
 
 
 def _boot_test_proxmox(dst, vmid: int, timeout: int, ev: Events) -> str:

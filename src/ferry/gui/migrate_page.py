@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from html import escape as esc
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -295,6 +296,24 @@ class MigratePage(QWidget):
         self.keep_partial.setChecked(True)
         self.keep_staging = QCheckBox("Keep the temporary disk copies on the Proxmox node")
         self.used_size = QCheckBox("Check space against real usage instead of full disk size")
+        self.direct = QCheckBox("Read disks straight from the ESXi host (faster)")
+        self.direct.setChecked(True)
+        self.direct.setToolTip("vCenter issues a one-time ticket so the Proxmox node reads each disk from the ESXi host that "
+                               "holds it. If the node can't reach the host, Ferry copies through vCenter instead.")
+        self.fast = QCheckBox("Fast verify (skip reading the disk back)")
+        self.fast.setToolTip("Saves one or two full passes over each disk. The size and the SHA-256 of the stream are still "
+                             "checked, but the stored disk is not read back and compared.")
+        self.limit = QSpinBox()
+        self.limit.setRange(0, 10000)
+        self.limit.setSingleStep(10)
+        self.limit.setSuffix(" MB/s")
+        self.limit.setSpecialValueText("no limit")
+        self.limit_row = QWidget()
+        lr = QHBoxLayout(self.limit_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.addWidget(QLabel("Bandwidth limit"))
+        lr.addWidget(self.limit)
+        lr.addStretch()
         self.margin = QSpinBox()
         self.margin.setRange(0, 100)
         self.margin.setValue(10)
@@ -309,10 +328,11 @@ class MigratePage(QWidget):
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
-        for cb in (self.keep_mac, self.shutdown, self.checksum, self.verify_conv, self.boot_test, self.rollback,
-                   self.keep_partial, self.keep_staging, self.used_size):
+        for cb in (self.keep_mac, self.shutdown, self.direct, self.checksum, self.verify_conv, self.fast, self.boot_test,
+                   self.rollback, self.keep_partial, self.keep_staging, self.used_size):
             rl.addWidget(cb)
         rl.addLayout(mrow)
+        rl.addWidget(self.limit_row)
         rl.addWidget(self.verify_note)
         rl.addStretch()
 
@@ -386,16 +406,20 @@ class MigratePage(QWidget):
         f.labelForField(self.bridge_combo).setText("Virtual switch" if is_hv else "Network bridge")
         self.keep_staging.setVisible(is_px)
         self.checksum.setVisible(is_px and src_t == "vmware")
+        self.direct.setVisible(is_px and src_t == "vmware")
+        self.fast.setVisible(is_px)
+        self.limit_row.setVisible(is_px and src_t == "vmware")
         self.verify_conv.setVisible(is_hv)
         if is_hv:
             note = ("Every disk is streamed through this computer to the Hyper-V host over SMB, then Windows converts it to VHDX. "
                     "The SHA-256 of what was read from the source is compared with the file on the host and with the VHDX content.")
         elif src_t == "esxssh":
             note = ("Every disk is streamed from the ESX host through this computer to the Proxmox node. Its SHA-256 is "
-                    "compared with the copy on the node, then the imported disk is compared block by block.")
+                    "checked against the stored disk afterwards, unless you choose fast verify.")
         else:
-            note = ("The Proxmox node downloads each disk directly from VMware; the size is checked and the imported "
-                    "disk is compared block by block.")
+            note = ("The Proxmox node downloads each disk itself (from the ESXi host when it can), taking a SHA-256 "
+                    "while copying. Then the stored disk is read back and checked against it, unless you choose fast verify. "
+                    "On LVM-thin and ZFS storage the disk goes straight into the volume with no staging copy.")
         self.verify_note.setText(note)
 
     def _load_dest(self, node=None):
@@ -459,6 +483,9 @@ class MigratePage(QWidget):
             boot_test=self.boot_test.isChecked(),
             rollback_on_fail=self.rollback.isChecked(),
             keep_partial=self.keep_partial.isChecked(),
+            direct_esxi=self.direct.isChecked(),
+            fast_verify=self.fast.isChecked() and not is_hv,
+            limit_mbps=self.limit.value() if not is_hv else 0,
             disk_format=None if is_hv else self.disk_fmt.currentData(),
             win=None if (is_hv or not self.win_on.isChecked()) else WinProfile(
                 enabled=True, cpu_type=self.win_cpu.currentData(), onboot=self.win_onboot.isChecked(),
@@ -521,12 +548,14 @@ class MigratePage(QWidget):
     def _build_run(self):
         self.stage_lbl = QLabel("Ready")
         self.stage_lbl.setObjectName("sectiontitle")
+        self.stage_lbl.setTextFormat(Qt.PlainText)
         self.pct_lbl = QLabel("")
         self.pct_lbl.setObjectName("bigstat")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar_lbl = QLabel("")
         self.bar_lbl.setObjectName("muted")
+        self.bar_lbl.setTextFormat(Qt.PlainText)
         self.run_banner = Banner()
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -707,11 +736,11 @@ class MigratePage(QWidget):
         if idx == 2:
             vm = self.spec
             self.summary.setText(
-                f"<b>{vm.name}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
+                f"<b>{esc(vm.name)}</b> &nbsp;·&nbsp; {vm.cpus} vCPU · {human(vm.memory_mb * 1024**2)} RAM · {len(vm.disks)} disk(s), "
                 f"{human(vm.total_provisioned)} · {vm.firmware.value.upper()}<br>"
-                f"<span style='color:{MUTED}'>{self.src_combo.currentData()} → {self.dst_combo.currentData()}"
-                f"{(' · ' + str(self.node_combo.currentData())) if self._dest_type == 'proxmox' else ''} · "
-                f"{self.storage_combo.currentData()} · {self.bridge_combo.currentText()}</span>")
+                f"<span style='color:{MUTED}'>{esc(str(self.src_combo.currentData()))} → {esc(str(self.dst_combo.currentData()))}"
+                f"{(' · ' + esc(str(self.node_combo.currentData()))) if self._dest_type == 'proxmox' else ''} · "
+                f"{esc(str(self.storage_combo.currentData()))} · {esc(self.bridge_combo.currentText())}</span>")
             self._run_checks()
         self._update_nav()
 

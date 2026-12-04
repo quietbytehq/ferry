@@ -29,6 +29,7 @@ class SpaceInputs:
     margin: float = 0.10      # safety margin, 10% by default
     thin_target: bool = False # target storage is thin (lvmthin, zfs, qcow2 dir)
     use_used_size: bool = False  # trust the source's real usage instead of provisioned size
+    no_staging: bool = False     # disks stream straight into the target volumes
 
 
 @dataclass
@@ -55,7 +56,7 @@ def space_need(spec: VMSpec, s: SpaceInputs) -> SpaceNeed:
         sizes_target = sizes
     target = int(sum(sizes_target) * m)
     # staging downloads are written sparse, but plan for the worst case
-    staging = int((sum(sizes) if s.keep_staging else max(sizes, default=0)) * m)
+    staging = 0 if s.no_staging else int((sum(sizes) if s.keep_staging else max(sizes, default=0)) * m)
     combined = target + staging if s.same_filesystem else None
     return SpaceNeed(target, staging, combined)
 
@@ -70,8 +71,11 @@ def space_checks(spec: VMSpec, s: SpaceInputs) -> list[Check]:
     else:
         st = OK if s.target_free >= need.target else FAIL
         checks.append(Check("Destination storage space", st, f"need {human(need.target)}, free {human(s.target_free)}"))
-        st = OK if s.staging_free >= need.staging else FAIL
-        checks.append(Check("Staging space on destination host", st, f"need {human(need.staging)}, free {human(s.staging_free)}"))
+        if s.no_staging:
+            checks.append(Check("Staging space on destination host", OK, "not needed: disks stream straight into the storage"))
+        else:
+            st = OK if s.staging_free >= need.staging else FAIL
+            checks.append(Check("Staging space on destination host", st, f"need {human(need.staging)}, free {human(s.staging_free)}"))
     if s.thin_target and not s.use_used_size and spec.total_used < spec.total_provisioned:
         checks.append(Check("Thin provisioning", OK,
                             f"guest currently uses ~{human(spec.total_used)} of {human(spec.total_provisioned)}; "

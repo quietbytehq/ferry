@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -69,10 +68,12 @@ def svg(name: str, color: str, stroke: float = 2.0) -> str:
 
 
 def _cache_dir() -> Path:
-    import getpass
+    # in the user's own data folder, never a shared temp folder (where another local user could plant
+    # files or links under a guessable name)
+    from ..paths import data_dir
 
-    base = Path(tempfile.gettempdir()) / f"ferry-icons-{getpass.getuser()}"
-    base.mkdir(parents=True, exist_ok=True)
+    base = data_dir() / "icons"
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
     return base
 
 

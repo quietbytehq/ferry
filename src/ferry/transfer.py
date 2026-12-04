@@ -63,14 +63,14 @@ def _read_into(src, mv) -> int:
 class SSHFileSink:
     """Write a stream into a file on a Linux host through the system ssh client (fast, C-speed)."""
 
-    def __init__(self, host: str, user: str, path: str, key: str | None = None, port: int = 22):
+    def __init__(self, host: str, user: str, path: str, key: str | None = None, port: int = 22, sparse: bool = True):
         from .paths import popen_kwargs
         from .sshhelper import AskpassEnv, node_ssh_args
 
         args, passphrase = node_ssh_args(host, user, port, key)
         self.askpass = AskpassEnv(passphrase)
         # umask 077: the staged disk image is readable by root only
-        remote = f"umask 077; dd of={shlex.quote(path)} bs=4M iflag=fullblock conv=sparse status=none"
+        remote = f"umask 077; dd of={shlex.quote(path)} bs=4M iflag=fullblock {'conv=sparse ' if sparse else ''}status=none"
         self.p = subprocess.Popen(args + [remote], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE, bufsize=0, env=self.askpass.env(), **popen_kwargs())
 

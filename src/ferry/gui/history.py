@@ -128,6 +128,8 @@ class HistoryPage(QWidget):
         self.detail_sub.setObjectName("muted")
         self.detail_sub.setWordWrap(True)
         self.detail_sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        for lbl in (self.detail_title, self.detail_sub):
+            lbl.setTextFormat(Qt.PlainText)  # VM names and paths come from other systems: never render them as HTML
         self.detail_banner = Banner()
         self.disks = table(["Disk", "Size", "Volume / file", "Size", "Copy hash", "Final disk", "Time"], stretch_col=2)
         self.checks = checks_table()

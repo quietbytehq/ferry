@@ -67,6 +67,13 @@ def card(*widgets: QWidget, title: str | None = None, icon_name: str | None = No
     return shadow(f)
 
 
+def plain_tip(text: str) -> str:
+    """A tooltip that shows text from a remote host literally (Qt would render HTML found in it) and wraps."""
+    from html import escape
+
+    return f"<qt>{escape(str(text))}</qt>"
+
+
 def subhead(text: str) -> QLabel:
     lbl = QLabel(text.upper())
     lbl.setObjectName("subhead")
@@ -334,4 +341,4 @@ def fill_checks(t: QTableWidget, checks) -> None:
         t.setItem(r, 0, status_cell(c.status))
         t.setItem(r, 1, cell(c.name, bold=c.status == FAIL))
         t.setItem(r, 2, cell(c.detail, RED if c.status == FAIL else None))
-        t.item(r, 2).setToolTip(c.detail)
+        t.item(r, 2).setToolTip(plain_tip(c.detail))

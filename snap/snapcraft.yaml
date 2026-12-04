@@ -9,7 +9,7 @@ description: |
 
   Passwords are kept in your desktop keyring. After installing, allow that:
     sudo snap connect ferry-v2v:password-manager-service
-version: '0.8.0'
+version: '0.9.0'
 license: Apache-2.0
 icon: assets/ferry-256.png
 base: core24

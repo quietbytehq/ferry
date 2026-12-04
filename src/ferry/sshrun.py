@@ -89,11 +89,15 @@ class SSH:
             raise RemoteError(cmd, code, res.stderr or res.stdout)
         return res
 
-    def start(self, cmd: str):
-        """Start a long command without waiting; returns its channel."""
+    def start(self, cmd: str, stdin_data: str | None = None):
+        """Start a long command without waiting; returns its channel. `stdin_data` is sent on its standard
+        input (for secrets: they never touch the host's disk or its process list)."""
         chan = self.client.get_transport().open_session()
         chan.set_combine_stderr(True)
         chan.exec_command(cmd)
+        if stdin_data is not None:
+            chan.sendall(stdin_data.encode())
+            chan.shutdown_write()
         return chan
 
     def write_file(self, path: str, content: str, mode: int = 0o600) -> None:
