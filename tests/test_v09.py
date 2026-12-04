@@ -279,9 +279,10 @@ def test_rbd_is_staged_not_streamed():
 
 
 def test_tooltip_and_icons_are_safe(tmp_path, monkeypatch):
-    from ferry.gui import icons, widgets
+    from ferry.gui import icons            # neither module imports Qt widgets: CI runners have no libEGL
+    from ferry.gui.textsafe import plain_tip
 
-    assert "<img" not in widgets.plain_tip('<img src="x">') and "&lt;img" in widgets.plain_tip('<img src="x">')
+    assert "<img" not in plain_tip('<img src="x">') and "&lt;img" in plain_tip('<img src="x">')
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     icons.icon_path.cache_clear()

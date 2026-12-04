@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from ..preflight import FAIL, OK, WARN
 from .icons import icon, icon_path, pixmap
+from .textsafe import plain_tip  # noqa: F401  (re-exported)
 from .style import AMBER, BORDER_STRONG, FAINT, GREEN, MUTED, NAVY, RED, TEAL, TEAL_DARK, TEXT, TONES
 
 STATUS_ICON = {OK: ("ok", GREEN), WARN: ("warn", AMBER), FAIL: ("fail", RED)}
@@ -65,13 +66,6 @@ def card(*widgets: QWidget, title: str | None = None, icon_name: str | None = No
     for w in widgets:
         lay.addWidget(w)
     return shadow(f)
-
-
-def plain_tip(text: str) -> str:
-    """A tooltip that shows text from a remote host literally (Qt would render HTML found in it) and wraps."""
-    from html import escape
-
-    return f"<qt>{escape(str(text))}</qt>"
 
 
 def subhead(text: str) -> QLabel:
