@@ -570,6 +570,8 @@ class MigratePage(QWidget):
             self.bridge_combo.setCurrentText(cur)
         self._update_nav()
 
+    # isHidden(), not isVisible(): _options() runs while the Destination page is off screen, and isVisible() is
+    # false for every widget on a page that isn't showing (audit H5)
     def _options(self) -> Options:
         is_hv = self._dest_type == "hyperv"
         return Options(
@@ -586,7 +588,7 @@ class MigratePage(QWidget):
             keep_staging=self.keep_staging.isChecked() and not is_hv,
             margin=self.margin.value() / 100,
             use_used_size=self.used_size.isChecked(),
-            checksum=self.checksum.isChecked() and self.checksum.isVisible(),
+            checksum=self.checksum.isChecked() and not self.checksum.isHidden(),
             verify_converted=self.verify_conv.isChecked(),
             boot_test=self.boot_test.isChecked(),
             rollback_on_fail=self.rollback.isChecked(),
@@ -596,10 +598,10 @@ class MigratePage(QWidget):
             limit_mbps=self.limit.value() if not is_hv else 0,
             keep_sockets=self.keep_sockets.isChecked() and not is_hv,
             disk_format=None if is_hv else self.disk_fmt.currentData(),
-            win=None if (is_hv or not self.win_on.isChecked()) else WinProfile(
+            win=None if (is_hv or self.win_card.isHidden() or not self.win_on.isChecked()) else WinProfile(
                 enabled=True, cpu_type=self.win_cpu.currentData(), onboot=self.win_onboot.isChecked(),
-                add_tpm=self.win_tpm.isChecked() and self.win_tpm.isVisible(),
-                prepare_virtio=self.win_virtio.isChecked() and self.win_virtio.isVisible()),
+                add_tpm=self.win_tpm.isChecked() and not self.win_tpm.isHidden(),
+                prepare_virtio=self.win_virtio.isChecked() and not self.win_virtio.isHidden()),
         )
 
     def _fmt_changed(self, *_, remember: bool = True):
@@ -868,8 +870,9 @@ class MigratePage(QWidget):
         """One VM of the queue ended (any way): record it and move on."""
         self.results.append((name, result, detail))
         if self._in_batch:
-            tone = {"success": "ok", "cancelled": "warn"}.get(result, "fail")
-            self._batch_row(name, {"success": "migrated", "cancelled": "cancelled"}.get(result, "failed"), tone, detail)
+            tone = {"success": "ok", "cancelled": "warn", "boot failed": "warn"}.get(result, "fail")
+            self._batch_row(name, {"success": "migrated", "cancelled": "cancelled", "boot failed": "boot failed"}
+                            .get(result, "failed"), tone, detail)
         if result == "cancelled":
             self._stop_batch = True
         if self.queue or self._stop_batch:
@@ -884,11 +887,14 @@ class MigratePage(QWidget):
         self.bar.setRange(0, 1000)
         if self._in_batch:
             ok = [n for n, r, _ in self.results if r == "success"]
-            bad = [n for n, r, _ in self.results if r not in ("success", "not started")]
+            nobt = [n for n, r, _ in self.results if r == "boot failed"]
+            bad = [n for n, r, _ in self.results if r not in ("success", "not started", "boot failed")]
             skipped = [n for n, r, _ in self.results if r == "not started"]
             self.stage_lbl.setText("Batch finished")
             self.result_table.hide()
             text = f"{len(ok)} of {len(self.results)} VMs migrated and verified."
+            if nobt:
+                text += f" Copied but the boot test failed: {', '.join(nobt)}."
             if bad:
                 text += f" Not migrated: {', '.join(bad)}."
             if skipped:
@@ -1018,6 +1024,12 @@ class MigratePage(QWidget):
             extra = (" Next: in Windows run virtio-win-guest-tools.exe from the CD drive, then use 'Switch to VirtIO' on the History page."
                      if rep.virtio == "prepared" else "")
             self.run_banner.show_msg("ok", f"{rep.vm} migrated as {where} and verified. Boot test: {rep.boot}.{extra}")
+        elif rep.result == "boot failed":
+            self.bar.setValue(1000)
+            self.stage_lbl.setText("Copied, boot test failed")
+            where = f"VM {rep.vmid}" if isinstance(rep.vmid, int) else f"Hyper-V VM in {rep.vmid}"
+            self.run_banner.show_msg("warn", f"{rep.vm} was copied to {where} and its disks verified, but the boot test "
+                                             f"didn't pass ({rep.boot}). Check the VM's console before using it.")
         elif rep.result == "cancelled":
             self.stage_lbl.setText("Cancelled")
             self.run_banner.show_msg("warn", "Migration cancelled. " + ("The half-built VM was removed." if self.rollback.isChecked() else ""))
@@ -1039,7 +1051,7 @@ class MigratePage(QWidget):
         if self._in_batch:
             secs = sum(d.seconds for d in rep.disks)
             detail = (f"VM {rep.vmid}, {human(sum(d.size for d in rep.disks))} in {int(secs // 60)} min, boot test: {rep.boot}"
-                      if rep.result == "success" else (rep.error or rep.result))
+                      if rep.result in ("success", "boot failed") else (rep.error or rep.result))
             self._batch_step(rep.vm, rep.result, str(detail)[:200])
             return
         self.finished.emit()

@@ -204,7 +204,7 @@ def test_plan_switch_moves_sata_to_virtio_scsi():
     assert changes["scsi1"].startswith("freenas-nfs:104/vm-104-disk-2.qcow2")
     assert changes["net0"] == "virtio=00:50:56:A1:22:33,bridge=vmbr0,queues=4"
     assert changes["ide2"] == "none,media=cdrom"
-    assert set(delete) == {"sata0", "sata1", "scsi30"}
+    assert set(delete) == {"sata0", "sata1"}          # scsi30 is removed by the fixer, only when it is Ferry's
     assert boot == "order=scsi0" and changes["scsihw"] == "virtio-scsi-single"
 
 

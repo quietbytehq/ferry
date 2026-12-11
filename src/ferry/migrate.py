@@ -90,6 +90,9 @@ class Options:
         return "e1000e" if spec.os_family == OSFamily.WINDOWS else "virtio"
 
 
+BOOT_FAILED = "boot failed"   # result: migrated and verified, but the boot test failed or was cancelled
+
+
 def options_to_dict(opt: "Options") -> dict:
     from dataclasses import asdict
 
@@ -493,8 +496,13 @@ def run(src, dst, vm_name: str, opt: Options, ev: Events | None = None) -> Repor
             _run_proxmox(src, dst, spec, opt, ev, rep)
         else:
             _run_hyperv(src, dst, spec, opt, ev, rep)
-        rep.result = "success"
-        ev.log("Migration finished", "ok")
+        boot = str(rep.boot or "")
+        if boot.startswith("failed") or boot.startswith("skipped: cancelled"):
+            rep.result = BOOT_FAILED       # disks copied and verified, but the VM was not seen running (audit M5)
+            ev.log(f"Migration finished, but the boot test did not pass: {boot}", "warn")
+        else:
+            rep.result = "success"
+            ev.log("Migration finished", "ok")
     except Exception as exc:  # noqa: BLE001
         cancelled = isinstance(exc, Cancelled)
         rep.result = "cancelled" if cancelled else "failed"
@@ -599,19 +607,22 @@ def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Event
     esc = lambda v: v.replace("\\", "\\\\").replace('"', '\\"')  # noqa: E731
     if direct:
         secret = f'header = "Cookie: {esc(direct["cookie"])}"\n'
-        tls = f"--pinnedpubkey {shlex.quote(direct['pin'])} "
+        tls = f"-k --pinnedpubkey {shlex.quote(direct['pin'])} "
     else:
         secret = _curl_config(src.ep.user, src.ep.password())
         tls = "--tlsv1.0 --ciphers 'DEFAULT:@SECLEVEL=0' " if src.ep.legacy_tls else ""
         if getattr(src, "spki", None):
-            tls += f"--pinnedpubkey {shlex.quote(src.spki)} "  # the node only talks to the certificate the user approved
+            # self-signed: skip the CA check, but only talk to the certificate the user approved
+            tls += f"-k --pinnedpubkey {shlex.quote(src.spki)} "
+        # no pin (the connection is set to trust CA-signed certificates): curl checks the certificate and host name
+        # against the node's CA list, never -k without a pin (audit H3)
     if limit_mbps:
         tls += f"--limit-rate {int(limit_mbps)}M "
     fifo, sumfile, pidf = shlex.quote(work + ".fifo"), shlex.quote(work + ".sha256"), shlex.quote(work + ".pid")
     prog, errf = shlex.quote(work + ".progress"), shlex.quote(work + ".err")
     inner = (f"set -o pipefail; umask 077; echo $$ > {pidf}; rm -f {fifo} {sumfile}; mkfifo {fifo}; "
              f"sha256sum < {fifo} > {sumfile} & h=$!; "
-             f"curl -sS --fail -k {tls}-K - -w '%{{stderr}}FERRYSIZE=%{{size_download}}\\n' {shlex.quote(url)} 2> {errf} "
+             f"curl -sS --fail {tls}-K - -w '%{{stderr}}FERRYSIZE=%{{size_download}}\\n' {shlex.quote(url)} 2> {errf} "
              f"| tee {fifo} | dd of={shlex.quote(target)} bs=4M iflag=fullblock {'conv=sparse ' if sparse else ''}status=progress 2> {prog}; "
              f"rc=$?; wait $h; rm -f {fifo}; exit $rc")
     try:
@@ -630,7 +641,12 @@ def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Event
         if code != 0:
             err = ssh.run(f"grep -v FERRYSIZE {errf} 2>/dev/null | tail -2; tr '\\r' '\\n' < {prog} 2>/dev/null "
                           f"| grep -v '^[0-9]' | tail -2", check=False).stdout.strip()
-            raise RuntimeError(f"Download of {label} failed ({code}): {err[-500:] or 'no error text'}")
+            hint = ""
+            if "-k " not in tls and re.search(r"SSL certificate|certificate verify|curl: \(60\)", err):
+                hint = (" The Proxmox node doesn't trust this server's certificate. Add the CA to the node "
+                        "(/usr/local/share/ca-certificates, then update-ca-certificates), or untick 'trusted CA' on the "
+                        "connection so Ferry pins the certificate you approve.")
+            raise RuntimeError(f"Download of {label} failed ({code}): {err[-500:] or 'no error text'}{hint}")
         m = re.search(r"FERRYSIZE=(\d+)", ssh.run(f"grep -o 'FERRYSIZE=[0-9]*' {errf} | tail -1", check=False).stdout)
         if not m:
             raise RuntimeError(f"Download of {label}: the node did not report how many bytes it received")

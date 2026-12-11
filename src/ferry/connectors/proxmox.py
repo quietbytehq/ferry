@@ -457,7 +457,13 @@ class ProxmoxConnector(Connector):
                     raise RuntimeError(f"Proxmox task failed: {st.get('exitstatus')}")
                 return
             if ev is not None and ev.is_cancelled():
-                raise RuntimeError("Cancelled by user")
+                try:                                  # stop the task too (a download or backup would run on)
+                    self.api.nodes(self.node).tasks(upid).delete()
+                except Exception:  # noqa: BLE001
+                    pass
+                from ..events import Cancelled
+
+                raise Cancelled("Cancelled by user")
             time.sleep(3)
         raise TimeoutError("Proxmox task timed out")
 

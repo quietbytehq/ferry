@@ -1,6 +1,6 @@
 """Ferry: carry virtual machines between VMware, Proxmox VE and Hyper-V."""
 
-__version__ = "0.11.1"
+__version__ = "0.11.2"
 
 
 def _no_proxy() -> None:

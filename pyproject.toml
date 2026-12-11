@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ferry-v2v"
-version = "0.11.1"
+version = "0.11.2"
 description = "Ferry: migrate virtual machines between VMware ESXi, Proxmox VE and Hyper-V, with pre-flight space checks and post-migration verification."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -15,8 +15,9 @@ dependencies = [
   "keyring>=24",
   "pyvmomi>=8.0",
   "proxmoxer>=2.0",
-  "requests>=2.31",
-  "paramiko>=3.0",
+  "requests>=2.33",
+  "paramiko>=3.4",
+  "cryptography>=42",
   "pywinrm>=0.4.3",
   "smbprotocol>=1.13",
   "tomli>=2.0; python_version < '3.11'",

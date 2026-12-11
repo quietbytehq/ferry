@@ -304,3 +304,76 @@ def test_system_proxy_is_bypassed(monkeypatch):
     importlib.reload(ferry)
     assert requests.utils.get_environ_proxies("https://172.16.0.44:8006/api2/json") == {}  # …Ferry bypasses it
     assert requests.utils.get_environ_proxies("https://pve1.example.org:8006/") == {}
+
+
+def test_node_pull_never_skips_the_certificate_check_without_a_pin(monkeypatch):
+    """Audit H3: a CA-verified connection has no pin, so curl must verify the certificate itself (no -k)."""
+    monkeypatch.setattr(FakeSrc, "direct_read", lambda self, disk: None)
+    _, ssh, _ = run("lvmthin", direct_esxi=False)
+    pinned = ssh.started[0]
+    assert " -k --pinnedpubkey sha256//vc " in pinned
+    orig = FakeSrc.__init__
+
+    def no_pin(self):
+        orig(self)
+        self.spki = None
+    monkeypatch.setattr(FakeSrc, "__init__", no_pin)
+    _, ssh, _ = run("lvmthin", direct_esxi=False)
+    pull = ssh.started[0]
+    assert "curl -sS --fail -K - " in pull and " -k " not in pull and "--pinnedpubkey" not in pull
+
+
+def test_esx_ssh_asks_about_an_unknown_host_key_before_any_password(tmp_path, monkeypatch):
+    """Audit H2: no accept-new on the real connection; the key is fetched with every login method off."""
+    import base64
+
+    from ferry.connectors import esxssh
+    from ferry.trust import TrustError, accept
+
+    kh = tmp_path / "known_hosts"
+    monkeypatch.setattr(esxssh, "KNOWN_HOSTS", kh)
+    monkeypatch.setattr("ferry.trust.known_hosts", lambda: kh)
+    key = base64.b64encode(b"\x00\x00\x00\x07ssh-rsa fake key").decode()
+    seen = []
+
+    def fake_run(args, **kw):
+        seen.append(args)
+        scratch = next(a.split("=", 1)[1] for a in args if a.startswith("UserKnownHostsFile="))
+        open(scratch, "w").write(f"10.0.0.5 ssh-rsa {key}\n")
+        return type("R", (), {"returncode": 255, "stdout": b"", "stderr": b"Permission denied"})()
+    monkeypatch.setattr(esxssh.subprocess, "run", fake_run)
+    assert "StrictHostKeyChecking=yes" in esxssh.LEGACY_OPTS and "StrictHostKeyChecking=accept-new" not in esxssh.LEGACY_OPTS
+    with pytest.raises(TrustError) as e:
+        esxssh.check_host_key("10.0.0.5", 22)
+    scan = seen[0]
+    for off in ("BatchMode=yes", "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "PubkeyAuthentication=no"):
+        assert off in scan
+    assert not kh.exists()                                   # nothing trusted until the user says so
+    accept(e.value)
+    esxssh.check_host_key("10.0.0.5", 22)                    # approved key: no question
+    other = base64.b64encode(b"\x00\x00\x00\x07ssh-rsa other").decode()
+    key = other
+    with pytest.raises(TrustError) as e2:
+        esxssh.check_host_key("10.0.0.5", 22)
+    assert e2.value.changed
+
+
+@pytest.mark.parametrize("boot,result", [("failed: VM is not running", "boot failed"),
+                                         ("skipped: cancelled by user (VM left running)", "boot failed"),
+                                         ("passed: guest agent responded", "success"), (None, "success")])
+def test_failed_boot_test_is_not_reported_as_success(monkeypatch, tmp_path, boot, result):
+    """Audit M5."""
+    import ferry.migrate as m
+    from ferry.preflight import PreflightResult
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    ep = type("E", (), {"name": "x"})()
+    src = type("S", (), {"ep": ep, "platform": "vmware"})()
+    dst = type("D", (), {"ep": ep, "platform": "proxmox", "node": "pve1"})()
+    monkeypatch.setattr(m, "plan", lambda *a: (spec(), PreflightResult([])))
+
+    def fake_run(s, d, sp, opt, ev, rep):
+        rep.boot = boot
+    monkeypatch.setattr(m, "_run_proxmox", fake_run)
+    rep = m.run(src, dst, "vm", Options(storage="x"))
+    assert rep.result == result

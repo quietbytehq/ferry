@@ -151,3 +151,23 @@ def test_single_vm_and_scheduled_start(page):
     page._start()
     page._cancel()
     assert launched == ["b"] and not page.running and page._wait_until is None
+
+
+def test_windows_options_reach_the_engine_from_the_checks_page(page):
+    """Audit H5: _options() runs while the Destination page is off screen; ticked options must still be on."""
+    import dataclasses
+
+    w = dataclasses.replace(vm("win", gid="windows2019srv_64Guest"), firmware=Firmware.UEFI)
+    page._show_vms([w])
+    _select(page, [0])
+    page._apply_dest_type("proxmox")
+    page.win_on.setChecked(True)
+    page.win_virtio.setChecked(True)
+    page.win_tpm.setChecked(True)
+    page.checksum.setChecked(True)
+    page.stack.setCurrentIndex(page.stack.count() - 1)          # Checks / Migrate page showing, Destination not
+    opt = page._options()
+    assert opt.win and opt.win.prepare_virtio and opt.win.add_tpm and opt.checksum
+    page._apply_dest_type("hyperv")                                # options that don't apply stay off
+    opt = page._options()
+    assert opt.win is None and not opt.checksum

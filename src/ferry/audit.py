@@ -238,7 +238,9 @@ def audit_vm(node: str, vmid: int, state: str, cfg: dict, node_threads: int, mix
                                                                     "doesn't depend on that storage"))
     if state == "running" and str(cfg.get("onboot", "0")) != "1":
         F(Finding("Start at boot", INFO, "off", "the VM stays off after the host restarts"))
-    if "ferry-virtio-temp=" in str(cfg.get("description", "")):
+    from .winopt import ferry_temp_disk
+
+    if ferry_temp_disk(cfg):
         F(Finding("Temporary disk", WARN, "still attached", "Ferry's driver-install disk: remove it after the switch"))
 
     a.fixes = recommended_fixes(a, cfg)

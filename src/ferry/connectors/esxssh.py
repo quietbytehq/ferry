@@ -34,7 +34,7 @@ LEGACY_OPTS = [
     "-o", "ConnectTimeout=20",
     "-o", "ServerAliveInterval=30",
     "-o", "ServerAliveCountMax=6",
-    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "StrictHostKeyChecking=yes",       # only keys the user approved (audit H2); new ones are asked about first
     "-o", "LogLevel=ERROR",
 ]
 
@@ -228,11 +228,62 @@ def _write_askpass(folder: str) -> str:
     return write_askpass(folder)
 
 
+def scan_host_key(host: str, port: int, timeout: float = 40) -> tuple[str, str]:
+    """(key type, base64 key) the host offers, fetched with the same ssh client and algorithms Ferry uses, and with
+    every login method switched off: nothing about the user is sent. The key lands in a throwaway file only."""
+    folder = tempfile.mkdtemp(prefix="ferry-scan-")
+    scratch = os.path.join(folder, "known_hosts")
+    try:
+        pairs = zip(LEGACY_OPTS[::2], LEGACY_OPTS[1::2])
+        opts = [x for flag, val in pairs if not val.startswith("StrictHostKeyChecking=") for x in (flag, val)]
+        args = [ssh_binary(), *opts, "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={scratch}",
+                "-o", "GlobalKnownHostsFile=" + ("NUL" if WINDOWS else "/dev/null"), "-o", "HashKnownHosts=no",
+                "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+                "-o", "PubkeyAuthentication=no", "-o", "GSSAPIAuthentication=no", "-p", str(port),
+                "--", f"ferry-scan@{host}", "true"]
+        subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **popen_kwargs())
+        for line in (open(scratch).read().splitlines() if os.path.exists(scratch) else []):
+            parts = line.split()
+            if len(parts) >= 3:
+                return parts[1], parts[2]
+    finally:
+        import shutil
+
+        shutil.rmtree(folder, ignore_errors=True)
+    raise RuntimeError(f"ssh {host}: could not read the host's SSH key (is SSH on port {port} reachable?)")
+
+
+def check_host_key(host: str, port: int) -> None:
+    """Raise TrustError unless the key this host offers is one the user approved in Ferry's known_hosts."""
+    import base64
+    import hashlib
+
+    from ..trust import TrustError, ssh_host_entry
+
+    ktype, kb64 = scan_host_key(host, port)
+    entry = ssh_host_entry(host, port)
+    saved = []
+    if KNOWN_HOSTS.exists():
+        for line in KNOWN_HOSTS.read_text().splitlines():
+            p = line.split()
+            if len(p) >= 3 and entry in p[0].split(","):
+                saved.append((p[1], p[2]))
+    if (ktype, kb64) in saved:
+        return
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(kb64)).digest()).decode().rstrip("=")
+    old = next((b for t, b in saved if t == ktype), None)
+    oldfp = ("SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(old)).digest()).decode().rstrip("=")
+             if old else None)
+    raise TrustError("ssh", host, port, fp, changed=bool(old), old=oldfp, data={"key_type": ktype, "key_b64": kb64})
+
+
 class ESXSSHConnector(Connector):
     platform = "esxssh"
 
     def __init__(self, ep: Endpoint):
         self.ep = ep
+        # the host key is checked (and, if new, asked about) before any password or key is offered
+        check_host_key(ep.host, ep.port or ep.ssh_port or 22)
         self._pw = None if ep.ssh_key else ep.password()
         self._askpass_dir = tempfile.mkdtemp(prefix="ferry-")
         self._askpass = _write_askpass(self._askpass_dir)
@@ -250,7 +301,7 @@ class ESXSSHConnector(Connector):
         else:
             args += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1",
                      "-o", "PubkeyAuthentication=no"]
-        return args + [f"{user}@{self.ep.host}", remote]
+        return args + ["--", f"{user}@{self.ep.host}", remote]
 
     def _env(self) -> dict:
         env = dict(os.environ)

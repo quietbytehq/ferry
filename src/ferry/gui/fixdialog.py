@@ -121,6 +121,13 @@ class FixDialog(QDialog):
                 changes.addLayout(row)
             else:
                 changes.addWidget(cb)
+        if "tempdisk" not in self.boxes:   # shown once 'Attach the drivers' has added the disk in this dialog
+            cb = QCheckBox(FIXES["tempdisk"][0])
+            cb.setChecked(True)
+            cb.toggled.connect(self._refresh)
+            cb.hide()
+            self.boxes["tempdisk"] = cb
+            changes.addWidget(cb)
         if "sockets" in self.boxes and "numa" in self.boxes:   # one or the other
             self.boxes["sockets"].toggled.connect(lambda on: on and self.boxes["numa"].setChecked(False))
             self.boxes["numa"].toggled.connect(lambda on: on and self.boxes["sockets"].setChecked(False))
@@ -301,12 +308,15 @@ class FixDialog(QDialog):
                                  + describe(info["network_retry"])
                                  + (". Click 'Put the network settings back…' to try again." if info["agent"] else
                                     ". Start the VM and click 'Check again', then try again."))
+        from ..winopt import ferry_temp_disk
+
+        self.boxes["tempdisk"].setVisible(bool(ferry_temp_disk(info["cfg"])))
         self.recheck_btn.setEnabled(True)
         self._refresh()
 
     def _opts(self) -> FixOptions:
         return FixOptions(
-            fixes={fx for fx, cb in self.boxes.items() if cb.isChecked()},
+            fixes={fx for fx, cb in self.boxes.items() if cb.isChecked() and not cb.isHidden()},
             cpu_type=self.cpu_type.currentData() if "cpu" in self.boxes else "x86-64-v2-AES",
             backup_storage=self.backup_to.currentData() if self.backup.isChecked() else None,
             keep_ip=self.keep_ip.isChecked(), tweaks=self.tweaks.isChecked() and self.a.os == "Windows",
@@ -450,9 +460,13 @@ class FixDialog(QDialog):
         def done(rep):
             msg = {"success": "Changes applied.", "nothing to change": "Nothing needed changing."}.get(rep["result"],
                                                                                                     rep["result"])
+            if rep.get("warning"):
+                msg = "Changes applied, with a warning. " + rep["warning"]
             if rep.get("backup"):
                 msg += f" Restore point: {rep['backup']}."
             self._finish(True, msg + f" Log: {rep.get('log', '')}")
+            if rep.get("warning"):
+                self.banner.show_msg("warn", msg + f" Log: {rep.get('log', '')}")
             self.after.show()
 
         t = workers.start(job_fix, self.ep, self.a.node, self.a.vmid, o, with_events=True,

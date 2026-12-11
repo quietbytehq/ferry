@@ -24,13 +24,29 @@ import re
 import time
 from dataclasses import dataclass
 
-from .events import Events
+from .events import Cancelled, Events
 from .models import Firmware, VMSpec
 
 VIRTIO_ISO_URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+VIRTIO_ISO_MAX = 4 << 30   # a sanity cap for the local download (the ISO is about 900 MB)
 VIRTIO_ISO_NAME = "virtio-win.iso"
 TEMP_SLOT = "scsi30"
 MARKER = "ferry-virtio-temp"
+TEMP_SIZE = "1G"
+
+
+def ferry_temp_disk(cfg: dict) -> str | None:
+    """The volume at TEMP_SLOT if, and only if, it is Ferry's own temporary disk: the description marker says Ferry
+    put a disk there and the disk is the 1 GiB Ferry creates. Anything else at scsi30 is the user's disk."""
+    val = str(cfg.get(TEMP_SLOT, ""))
+    if not val or "media=cdrom" in val:
+        return None
+    if not re.search(rf"(?:^|\n){MARKER}={TEMP_SLOT};", str(cfg.get("description", ""))):
+        return None
+    opts = dict(o.split("=", 1) for o in val.split(",")[1:] if "=" in o)
+    if opts.get("size", "").upper() not in (TEMP_SIZE, "1024M"):
+        return None
+    return val.split(",")[0]
 
 # VMware guestOS ids (ESX 3.x .vmx values and vSphere API guestIds) -> Proxmox ostype
 _OSTYPE_RULES = [
@@ -119,14 +135,20 @@ def get_virtio_iso(dst, ev: Events, iso_storage: str | None = None) -> str:
             with requests.get(VIRTIO_ISO_URL, stream=True, timeout=60) as r:
                 r.raise_for_status()
                 total, done = int(r.headers.get("content-length", 0)), 0
+                if total > VIRTIO_ISO_MAX:
+                    raise RuntimeError(f"the server offers {total} bytes, more than a virtio-win ISO can be")
                 with open(path, "wb") as f:
                     for chunk in r.iter_content(1 << 20):
                         ev.check_cancel()
                         f.write(chunk)
                         done += len(chunk)
+                        if done > VIRTIO_ISO_MAX:
+                            raise RuntimeError("the download is larger than a virtio-win ISO can be")
                         ev.progress("virtio-win.iso", done, total or done)
             ev.stage(f"Uploading virtio-win.iso to {store}")
             dst.wait_task(dst.upload_iso(store, path, VIRTIO_ISO_NAME), timeout=3600, ev=ev)
+    except Cancelled:
+        raise                                         # Cancel means stop, not "try the node instead" (audit M4)
     except Exception as e:  # noqa: BLE001
         ev.log(f"Download on this computer failed ({str(e)[:160]}); asking {dst.node} to download it", "warn")
         ev.stage(f"Downloading virtio-win.iso to {store} on {dst.node} (one time)")
@@ -138,7 +160,7 @@ def get_virtio_iso(dst, ev: Events, iso_storage: str | None = None) -> str:
 
 def free_cd_slot(cfg: dict) -> str | None:
     """A CD drive to put the ISO in: an existing IDE/SATA CD drive, else a free IDE slot (Windows has drivers)."""
-    for k in ("ide2", "ide3", "ide0", "ide1", "sata5", "sata4"):
+    for k in ("ide2", "ide3", "ide0", "ide1", "sata5", "sata4"):   # sata CD slots are ejected by plan_switch too
         if k in cfg and "media=cdrom" in str(cfg[k]):
             return k
     for k in ("ide2", "ide3", "ide0", "ide1"):
@@ -164,8 +186,13 @@ def prepare_virtio(dst, vmid: int, storage: str | None, prof: WinProfile | None,
     other_scsi = [k for k in cfg if re.fullmatch(r"scsi\d+", k) and k != TEMP_SLOT and "media=cdrom" not in str(cfg[k])]
     hw = str(cfg.get("scsihw", "lsi"))
     if storage and TEMP_SLOT not in cfg and (hw.startswith("virtio-scsi") or not other_scsi):
-        changes[TEMP_SLOT] = f"{storage}:1,iothread=1"
-        changes["scsihw"] = "virtio-scsi-single" if not hw.startswith("virtio-scsi") else hw
+        new_hw = "virtio-scsi-single" if not hw.startswith("virtio-scsi") else hw
+        # Proxmox accepts iothread only with the single-queue controller
+        changes[TEMP_SLOT] = f"{storage}:1" + (",iothread=1" if new_hw == "virtio-scsi-single" else "")
+        changes["scsihw"] = new_hw
+    elif TEMP_SLOT in cfg and not ferry_temp_disk(cfg):
+        ev.log(f"{TEMP_SLOT} already holds a disk that isn't Ferry's, so no temporary disk is added; "
+               "virtio-win-guest-tools.exe still installs the drivers", "warn")
     elif other_scsi and not hw.startswith("virtio-scsi"):
         ev.log("Disks already use the emulated SCSI controller, so no temporary disk is added; "
                "virtio-win-guest-tools.exe still installs the drivers", "warn")
@@ -173,7 +200,9 @@ def prepare_virtio(dst, vmid: int, storage: str | None, prof: WinProfile | None,
     if not (agent.startswith("1") or "enabled=1" in agent):
         changes["agent"] = "enabled=1"
     desc = re.sub(rf"\n?{MARKER}=\S*", "", str(cfg.get("description", "")))
-    changes["description"] = (desc + f"\n{MARKER}={TEMP_SLOT if TEMP_SLOT in changes or TEMP_SLOT in cfg else ''};cd={cd_slot}").strip()
+    # claim the slot only for a disk Ferry created now, or one an earlier run already proved to be Ferry's
+    ours = TEMP_SLOT in changes or bool(ferry_temp_disk(cfg))
+    changes["description"] = (desc + f"\n{MARKER}={TEMP_SLOT if ours else ''};cd={cd_slot}").strip()
     dst.set_config(vmid, **changes)
     for k, v in changes.items():
         if k != "description":
@@ -272,7 +301,7 @@ def plan_switch(cfg: dict, cpus: int, disks: bool = True, nics: bool = True) -> 
     """Work out the new config. Returns (changes, keys_to_delete, new_boot)."""
     changes: dict = {"scsihw": "virtio-scsi-single"} if disks else {}
     delete: list[str] = []
-    used = {int(k[4:]) for k in cfg if re.fullmatch(r"scsi\d+", k) and k != TEMP_SLOT}
+    used = {int(k[4:]) for k in cfg if re.fullmatch(r"scsi\d+", k)} | {int(TEMP_SLOT[4:])}   # scsi30 never reused
     renames: dict[str, str] = {}
     for key in sorted(cfg):
         if not disks or not re.fullmatch(r"(sata|ide)\d+", key):
@@ -283,6 +312,8 @@ def plan_switch(cfg: dict, cpus: int, disks: bool = True, nics: bool = True) -> 
         n = 0
         while n in used:
             n += 1
+        if n >= int(TEMP_SLOT[4:]):
+            raise ValueError("No free SCSI slot left for this disk (scsi0-scsi29 are taken)")
         used.add(n)
         vol = val.split(",")[0]
         keep = [o for o in val.split(",")[1:] if o.split("=")[0] not in ("discard", "ssd", "iothread")]
@@ -299,15 +330,13 @@ def plan_switch(cfg: dict, cpus: int, disks: bool = True, nics: bool = True) -> 
             continue
         rest = [o for o in parts[1:] if not o.startswith("queues=")]
         changes[key] = ",".join([f"virtio={mac}" if mac else "virtio", *rest, f"queues={queues}"])
-    if TEMP_SLOT in cfg:
-        delete.append(TEMP_SLOT)
     boot = cfg.get("boot", "")
     new_boot = None
     if boot.startswith("order="):
         order = [renames.get(x, x) for x in boot[6:].split(";")]
         new_boot = "order=" + ";".join(order)
         changes["boot"] = new_boot
-    m = re.search(rf"{MARKER}=\S*cd=(ide\d)", cfg.get("description", ""))
+    m = re.search(rf"{MARKER}=\S*cd=((?:ide|sata)\d)", cfg.get("description", ""))
     if m and m.group(1) in cfg:
         changes[m.group(1)] = "none,media=cdrom"
     return changes, delete, new_boot

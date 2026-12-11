@@ -18,7 +18,7 @@ from . import netkeep
 from .audit import disks as audit_disks, nics as audit_nics, os_kind, topology
 from .events import Events
 from .paths import data_dir
-from .winopt import MARKER, TEMP_SLOT, drivers_installed, plan_switch, windows_tweaks
+from .winopt import MARKER, TEMP_SLOT, drivers_installed, ferry_temp_disk, plan_switch, windows_tweaks
 
 DRIVER_FIXES = {"disks", "nics"}
 CPU_TYPES = ("x86-64-v2-AES", "x86-64-v3", "host")
@@ -57,7 +57,7 @@ def plan(cfg: dict, opt: FixOptions) -> tuple[dict, list[str]]:
         changes, dele, _ = plan_switch(cfg, vcpus, disks=want_disks, nics=want_nics)
         sets.update(changes)
         deletes += [d for d in dele if d != TEMP_SLOT]
-    if TEMP_SLOT in cfg and ("tempdisk" in opt.fixes or want_disks or want_nics):
+    if "tempdisk" in opt.fixes and ferry_temp_disk(cfg):   # never a disk Ferry didn't make
         deletes.append(TEMP_SLOT)
     if "cpu" in opt.fixes:
         if opt.cpu_type not in CPU_TYPES:
@@ -84,7 +84,8 @@ def preview(cfg: dict, opt: FixOptions) -> list[str]:
         if str(old) != str(v):
             lines.append(f"{k}: {old if old is not None else '(not set)'}  →  {v}")
     for k in deletes:
-        what = "Ferry's temporary disk (deleted)" if k == TEMP_SLOT else f"{cfg.get(k)}  (detached here, kept as above)"
+        what = (f"Ferry's temporary disk {cfg.get(k)} (deleted)" if k == TEMP_SLOT
+                else f"{cfg.get(k)}  (detached here, kept as above)")
         lines.append(f"{k}: remove {what}")
     return lines
 
@@ -105,7 +106,7 @@ def verify(before: dict, after: dict) -> list[str]:
     """Problems after the change: every disk of `before` (except the temporary one) attached exactly once and never
     as 'unused', and every network card's MAC still there."""
     problems = []
-    temp = str(before.get(TEMP_SLOT, "")).split(",")[0]
+    temp = ferry_temp_disk(before)
     now = disk_volumes(after)
     for vol, keys in disk_volumes(before).items():
         if vol == temp or all(k.startswith("unused") for k in keys):
@@ -173,7 +174,10 @@ def _apply(dst, vmid: int, sets: dict, deletes: list[str], ev: Events) -> None:
     temp_vol = None
     cur = dst.config(vmid)
     if TEMP_SLOT in deletes:
-        temp_vol = str(cur.get(TEMP_SLOT, "")).split(",")[0]
+        temp_vol = ferry_temp_disk(cur)       # checked again right before the change
+        if not temp_vol:
+            deletes = [d for d in deletes if d != TEMP_SLOT]
+            ev.log(f"{TEMP_SLOT} is no longer Ferry's temporary disk, so it is left alone", "warn")
     if sets:
         dst.set_config(vmid, **{k: v for k, v in sets.items()})
     if deletes:
@@ -421,7 +425,13 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
         if need_drivers:
             desc = re.sub(rf"\n?{MARKER}=\S*", "", str(after.get("description", ""))).strip()
             dst.set_config(vmid, description=(desc + "\nOptimized by Ferry").strip())
-        rep["result"] = "success"
+        net = rep.get("network_restored") or {}
+        if any(str(b).startswith(("FAIL", "NOTFOUND")) for b in net.get("problems", [])):
+            rep["result"] = "success with warnings"     # the VM works, but its IP settings need attention (audit M9)
+            rep["warning"] = ("The network settings weren't all put back: use 'Put the network settings back…' or "
+                              "enter them by hand: " + netkeep.describe(saved_net))
+        else:
+            rep["result"] = "success"
         save()
         return rep
     except Exception as e:  # noqa: BLE001

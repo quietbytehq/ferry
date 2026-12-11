@@ -287,7 +287,7 @@ def test_no_boot_means_exact_rollback(tmp_path, monkeypatch):
         pve.boots = "scsi0" not in pve.cfg                       # Windows only boots on the old SATA layout
     pve.start = start_broken
     with pytest.raises(RuntimeError, match="didn't come back"):
-        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, boot_timeout=60), Events())
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics", "tempdisk"}, boot_timeout=60), Events())
     for k in ("sata0", "sata1", "net0", "boot", "scsihw"):
         assert pve.cfg[k] == WIN_CFG[k], k
     assert "scsi0" not in pve.cfg and not any(k.startswith("unused") for k in pve.cfg)
@@ -332,11 +332,11 @@ def test_backup_runs_while_stopped_and_cpu_fixes(tmp_path, monkeypatch):
 
 
 def test_preview_lines():
-    lines = fixer.preview(WIN_CFG, opts(fixes={"disks", "cpu"}))
+    lines = fixer.preview(WIN_CFG, opts(fixes={"disks", "cpu", "tempdisk"}))
     assert any(ln.startswith("scsi0: (not set)  →  NAS2:134/vm-134-disk-0.qcow2") for ln in lines)
     assert any(ln.startswith("sata0: remove") and "kept as above" in ln for ln in lines)
     assert any(ln.startswith("cpu: kvm64  →  x86-64-v2-AES") for ln in lines)
-    assert any("temporary disk (deleted)" in ln for ln in lines)
+    assert any("temporary disk NAS2:134/vm-134-disk-2.qcow2" in ln and "(deleted)" in ln for ln in lines)
 
 
 def test_verify_catches_orphans_and_lost_macs():
@@ -478,3 +478,126 @@ def test_missing_settings_reads_what_windows_will_use():
     assert netkeep.missing_settings(saved, good) == []
     assert netkeep.missing_settings(saved, 'FERRYCHK=[]') == ["BC-24-11-DB-FC-1A"]
     assert "EnableDHCP -Value 0" in netkeep.REAPPLY_PS
+
+
+
+# ---- C1: scsi30 is deleted only when it is provably Ferry's own temporary disk -------------------------------------
+def _with(cfg, **kw):
+    c = dict(cfg)
+    c.update(kw)
+    return c
+
+
+def test_user_disk_at_scsi30_is_never_deleted():
+    from ferry.winopt import ferry_temp_disk
+
+    big = "ceph:vm-134-disk-9,size=2T"
+    no_marker = _with(WIN_CFG, scsi30=big, description="data server")
+    with_marker = _with(WIN_CFG, scsi30=big)            # marker present, but a 2 TB disk is not Ferry's 1 GiB disk
+    for cfg in (no_marker, with_marker):
+        assert ferry_temp_disk(cfg) is None
+        for fixes in ({"disks"}, {"nics"}, {"disks", "nics", "tempdisk"}):
+            sets, deletes = fixer.plan(cfg, opts(fixes=fixes))
+            assert "scsi30" not in deletes and "scsi30" not in sets
+        assert not any("temporary disk" in ln for ln in fixer.preview(cfg, opts(fixes={"disks", "tempdisk"})))
+    # Ferry's own disk: deleted only with the tick, and the preview names the volume
+    assert ferry_temp_disk(WIN_CFG) == "NAS2:134/vm-134-disk-2.qcow2"
+    assert "scsi30" not in fixer.plan(WIN_CFG, opts(fixes={"disks", "nics"}))[1]
+    assert "scsi30" in fixer.plan(WIN_CFG, opts(fixes={"disks", "tempdisk"}))[1]
+    assert any("vm-134-disk-2.qcow2" in ln and "deleted" in ln
+               for ln in fixer.preview(WIN_CFG, opts(fixes={"disks", "tempdisk"})))
+
+
+def test_apply_rechecks_scsi30_before_deleting(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG)
+    sets, deletes = fixer.plan(WIN_CFG, opts(fixes={"disks", "tempdisk"}))
+    pve.cfg["scsi30"] = "ceph:vm-134-disk-9,size=2T"    # swapped in after the preview
+    fixer._apply(pve, 134, sets, deletes, Events())
+    assert pve.cfg.get("scsi30") == "ceph:vm-134-disk-9,size=2T" and not pve.freed
+
+
+def test_prepare_does_not_claim_a_user_disk_at_scsi30():
+    from ferry import winopt
+
+    class Dst:
+        node = "pve3"
+
+        def __init__(self):
+            self.cfg = _with(WIN_CFG, scsi30="local-lvm:vm-100-disk-30,size=500G", description="db")
+            self.cfg.pop("ide2")
+
+        def config(self, vmid):
+            return dict(self.cfg)
+
+        def set_config(self, vmid, **kw):
+            self.cfg.update(kw)
+
+    d = Dst()
+    monkey_iso = winopt.get_virtio_iso
+    winopt.get_virtio_iso = lambda *a, **k: "NAS2-ISO:iso/virtio-win.iso"
+    try:
+        winopt.prepare_virtio(d, 134, None, None, Events())
+    finally:
+        winopt.get_virtio_iso = monkey_iso
+    assert d.cfg["scsi30"] == "local-lvm:vm-100-disk-30,size=500G"
+    assert "ferry-virtio-temp=;" in d.cfg["description"]
+    assert winopt.ferry_temp_disk(d.cfg) is None
+    assert "scsi30" not in fixer.plan(d.cfg, opts(fixes={"disks", "nics", "tempdisk"}))[1]
+
+
+def test_plan_switch_never_moves_a_disk_onto_scsi30():
+    from ferry.winopt import plan_switch
+
+    cfg = {f"scsi{i}": f"s:vm-1-disk-{i},size=1G" for i in range(29)}
+    cfg.update({"scsihw": "lsi", "sata0": "s:vm-1-disk-99,size=8G", "ostype": "win10"})
+    changes, delete, _ = plan_switch(cfg, cpus=2)
+    assert "scsi29" in changes and "scsi30" not in changes
+    cfg["sata1"] = "s:vm-1-disk-98,size=8G"
+    with pytest.raises(ValueError, match="No free SCSI slot"):
+        plan_switch(cfg, cpus=2)
+
+
+def test_cancelling_the_iso_download_does_not_fall_back_to_the_node(monkeypatch):
+    """Audit M4."""
+    from ferry import winopt
+    from ferry.events import Cancelled
+
+    class Resp:
+        headers = {"content-length": "10"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, n):
+            yield b"x" * 5
+            yield b"x" * 5
+
+    import requests
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: Resp())
+
+    class Dst:
+        node = "pve1"
+        asked = False
+
+        def find_iso_anywhere(self, prefix):
+            return None
+
+        def iso_storages(self):
+            return ["local"]
+
+        def download_iso(self, *a):
+            Dst.asked = True
+
+    ev = Events()
+    ev.is_cancelled = lambda: True
+    with pytest.raises(Cancelled):
+        winopt.get_virtio_iso(Dst(), ev)
+    assert not Dst.asked

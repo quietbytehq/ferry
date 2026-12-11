@@ -25,8 +25,8 @@ from ..models import human
 from .style import AMBER, GREEN, MUTED, RED
 from .widgets import badge, card, cell, checks_table, fill_checks, page_header, set_icon, subhead, table
 
-RESULT_COL = {"success": GREEN, "failed": RED, "aborted": AMBER, "cancelled": AMBER}
-RESULT_TONE = {"success": "ok", "failed": "fail", "aborted": "warn", "cancelled": "warn"}
+RESULT_COL = {"success": GREEN, "failed": RED, "aborted": AMBER, "cancelled": AMBER, "boot failed": AMBER}
+RESULT_TONE = {"success": "ok", "failed": "fail", "aborted": "warn", "cancelled": "warn", "boot failed": "warn"}
 
 
 def job_switch(ep, node, vmid, tweaks, remove_tools, events=None):
