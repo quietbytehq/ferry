@@ -17,7 +17,7 @@ Migrations are **cold**: the source VM is powered off while its disks are copied
 
 ## The app
 
-Ferry is a desktop app for Linux (Windows later). It has three pages:
+Ferry is a desktop app for Linux and Windows. It has four pages:
 
 - **Connections:** add your ESXi/vCenter hosts, Proxmox nodes and Hyper-V hosts, then test them. Passwords are stored in your system keyring (GNOME Keyring or KWallet), never in a file.
 - **Migrate:** a four-step flow.
@@ -26,6 +26,9 @@ Ferry is a desktop app for Linux (Windows later). It has three pages:
   3. **Checks:** Ferry runs every pre-flight check without changing anything. You can't start until they all pass.
   4. **Migrate:** a live progress bar with speed and time left, an activity log, and a Cancel button that cleans up after itself.
 - **History:** every migration with its checks and per-disk verification results.
+- **Optimize:** a read-only check of every VM already on your Proxmox cluster, whoever created it. Per VM it shows what slows it down (IDE or SATA disks, emulated network cards, CPU type `kvm64` or `host`, sockets without NUMA, more vCPUs than the host has threads, guest agent off, virtual IOMMU, host cache) and what to change, plus the vCPU load of every node. **Export to Excel** saves it as a three-sheet report (VMs, every finding, host load). Ferry changes nothing on this page yet; making the changes from it is planned for the next version.
+
+Several VMs can be migrated as a **batch** (select them with Ctrl or Shift), started now or at a set time. **Export list** on the Choose VM step saves an inventory with readiness and estimated copy time.
 
 ## What a migration does
 
@@ -114,7 +117,8 @@ A migrated Windows VM has no VirtIO drivers yet, so switching it straight to Vir
 - correct Proxmox OS type from the VMware guest ID (win11, win10, win8, win7, w2k8, w2k3, wxp, w2k), which turns on Hyper-V enlightenments and a local-time clock
 - QEMU guest agent on, fixed memory (ballooning off), standard VGA
 - discard + SSD emulation on every disk so Windows uses TRIM
-- CPU type: `x86-64-v2-AES` (live-migratable across the cluster), `x86-64-v3`, or `host` (fastest, same-CPU migration only)
+- CPU type: `x86-64-v2-AES` (live-migratable across the cluster), `x86-64-v3` (needs AVX2 on every node), or `host` (fastest, same-CPU migration only)
+- no host cache (`cache=none`, said explicitly) and no virtual IOMMU
 - start at boot, and optionally a TPM 2.0 for UEFI VMs
 - disks stay on SATA and the network on e1000e, so Windows boots without new drivers
 - for Windows 10/11 and Server 2016+: the virtio-win ISO (downloaded once to the node's ISO storage if missing) and a 1 GiB temporary VirtIO SCSI disk are attached
@@ -126,7 +130,11 @@ A migrated Windows VM has no VirtIO drivers yet, so switching it straight to Vir
 
 At the same step Ferry can also, through the guest agent: set the **High performance** power plan, turn off **hibernation and fast startup**, and **uninstall VMware Tools** (newer VMware Tools sometimes refuse to uninstall outside VMware; Ferry then says so and you remove it by hand).
 
-Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays on SATA/e1000e, since current virtio-win drivers don't support it. Remove VMware Tools once the VM runs on Proxmox. On NFS, Ferry uses qcow2 (snapshots work). Choose **raw** for more speed if you don't need snapshots.
+Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays on IDE or SATA with e1000, since current virtio-win drivers don't support it. Remove VMware Tools once the VM runs on Proxmox.
+
+**Disk format.** On NFS, Ferry uses qcow2 so VM snapshots work. On ZFS-backed storage qcow2 is copy-on-write on top of copy-on-write, which slows small random writes; choose **raw (faster, no VM snapshots)** on the Destination step for busy servers. Ferry remembers your choice.
+
+**CPU sockets.** Every new VM gets one socket with all its vCPUs as cores, because VMware's socket count means nothing on Proxmox. Tick **Keep the source's CPU socket layout** only for software licensed per socket; NUMA is then turned on. The checks also warn when the target node's running vCPUs plus the new VM exceed 1.5× its threads, and stop above 3×.
 
 ### Known limits (v0.1)
 
@@ -139,8 +147,8 @@ Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays o
 - Proxmox ↔ Hyper-V (`qemu-img` VHDX conversion, Gen1/Gen2 mapping, SMB/SCP transfer)
 - VMware ↔ Hyper-V
 - Optional VirtIO driver injection with `virt-v2v`
-- Batch migrations (queue several VMs)
-- AppImage, .deb, snap and Windows packages
+- Optimize page: apply the fixes (VirtIO switch for any VM, also without a guest agent, keeping static IP settings across the network card swap, optional backup first, virtio-win ISO without internet on the node)
+- Proxmox as a source
 
 ## License
 

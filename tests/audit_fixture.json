@@ -1,0 +1,208 @@
+{
+ "vms": [
+  {
+   "node": "pve1",
+   "vmid": 207,
+   "status": "stopped",
+   "cfg": {
+    "memory": "128",
+    "name": "vm207"
+   }
+  },
+  {
+   "node": "pve3",
+   "vmid": 104,
+   "status": "running",
+   "cfg": {
+    "numa": 0,
+    "unused2": "NAS1:104/vm-104-disk-1.qcow2",
+    "machine": "pc-q35-9.2,viommu=virtio",
+    "cores": 4,
+    "ostype": "win11",
+    "virtio1": "NAS2:104/vm-104-disk-1.qcow2,cache=writeback,discard=on,iothread=1,size=150G",
+    "scsihw": "virtio-scsi-single",
+    "boot": "order=virtio1",
+    "tpmstate0": "NAS2:104/vm-104-disk-0.raw,size=4M,version=v2.0",
+    "meta": "creation-qemu=8.0.2,ctime=1712225375",
+    "unused1": "NAS1:104/vm-104-disk-0.raw",
+    "smbios1": "uuid=7cad3c9d-0924-48f0-b295-6b0e8098d78a",
+    "efidisk0": "NAS2:104/vm-104-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=528K",
+    "unused0": "NAS1:104/vm-104-disk-0.qcow2",
+    "balloon": 0,
+    "cpu": "host",
+    "sockets": 2,
+    "net1": "virtio=BC:24:11:2A:A3:09,bridge=vmbr0,firewall=1",
+    "bios": "ovmf",
+    "name": "vm104",
+    "memory": "46000",
+    "vmgenid": "12ee3170-6ca0-4386-9d26-ed1d609397a5"
+   }
+  },
+  {
+   "node": "pve3",
+   "vmid": 121,
+   "status": "running",
+   "cfg": {
+    "vmgenid": "a019efa1-3056-4194-97ff-751ee3dd23b7",
+    "ide1": "NAS2:121/vm-121-disk-1.qcow2,size=200G",
+    "memory": "30048",
+    "name": "vm121",
+    "bios": "ovmf",
+    "cpu": "x86-64-v2-AES",
+    "sockets": 4,
+    "efidisk0": "NAS2:121/vm-121-disk-0.qcow2,efitype=4m,ms-cert=2023,pre-enrolled-keys=1,size=528K",
+    "ide0": "NAS2:121/vm-121-disk-2.qcow2,size=200G",
+    "smbios1": "uuid=3d8ff0c0-c626-401a-9fe9-9b9f45184eda",
+    "meta": "creation-qemu=10.1.2,ctime=1796793419",
+    "tpmstate0": "NAS2:121/vm-121-disk-0.raw,size=4M,version=v2.0",
+    "ide2": "NAS2-ISO:iso/install.iso,media=cdrom,size=5420564K",
+    "boot": "order=ide0;ide2;net0",
+    "scsihw": "virtio-scsi-single",
+    "net0": "e1000=BC:24:11:29:BE:FF,bridge=vmbr0",
+    "ostype": "win11",
+    "cores": 6,
+    "machine": "pc-q35-10.1",
+    "numa": 0
+   }
+  },
+  {
+   "node": "pve3",
+   "vmid": 131,
+   "status": "running",
+   "cfg": {
+    "meta": "creation-qemu=10.1.2,ctime=1796818445",
+    "smbios1": "uuid=8ca0bb03-5ed7-4973-b376-98954417a985",
+    "tablet": 1,
+    "boot": "order=sata0",
+    "agent": "enabled=1",
+    "sata0": "NAS2:131/vm-131-disk-0.qcow2,discard=on,size=100G,ssd=1",
+    "ostype": "win10",
+    "cores": 1,
+    "net0": "e1000e=00:50:56:99:3b:50,bridge=vmbr0",
+    "scsihw": "virtio-scsi-single",
+    "machine": "pc-i440fx-10.1",
+    "name": "vm131",
+    "vga": "std",
+    "memory": "4096",
+    "vmgenid": "250d54ee-b33a-40ee-b474-10a77f2bc9cb",
+    "balloon": 0,
+    "onboot": 1,
+    "sockets": 1,
+    "cpu": "x86-64-v2-AES"
+   }
+  },
+  {
+   "node": "pve4",
+   "vmid": 117,
+   "status": "running",
+   "cfg": {
+    "efidisk0": "NAS1:117/vm-117-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=528K",
+    "cpu": "host",
+    "scsihw": "virtio-scsi-single",
+    "boot": "order=ide0",
+    "meta": "creation-qemu=8.0.2,ctime=1729508860",
+    "net0": "virtio=DA:C9:DC:B0:6B:EF,bridge=vmbr0",
+    "ide0": "NAS1:117/vm-117-disk-1.qcow2,cache=writeback,discard=on,size=150G",
+    "ostype": "win11",
+    "balloon": 0,
+    "memory": "8096",
+    "cores": 4,
+    "bios": "ovmf",
+    "smbios1": "uuid=dbdb0848-0617-4c46-af05-bdf4ba818ae8",
+    "name": "vm117",
+    "sockets": 1,
+    "numa": 0,
+    "machine": "pc-q35-8.0,viommu=virtio",
+    "vga": "virtio",
+    "vmgenid": "c867aa27-c628-4334-a77b-256c64fccc4a"
+   }
+  },
+  {
+   "node": "pve4",
+   "vmid": 101,
+   "status": "running",
+   "cfg": {
+    "numa": 0,
+    "sockets": 2,
+    "vmgenid": "480b740a-3301-4047-86da-081f673672da",
+    "smbios1": "uuid=0f187ea1-d7a6-46fc-83ed-f1e759e1c5e7",
+    "onboot": 1,
+    "scsi0": "NAS1:101/vm-101-disk-0.qcow2,size=100G",
+    "name": "vm101",
+    "net0": "virtio=2E:69:46:6A:D4:12,bridge=vmbr0,firewall=1",
+    "ide2": "none,media=cdrom",
+    "boot": "order=scsi0;ide2;net0",
+    "cores": 2,
+    "memory": "8048",
+    "scsihw": "virtio-scsi-pci",
+    "ostype": "l26"
+   }
+  },
+  {
+   "node": "pve4",
+   "vmid": 119,
+   "status": "running",
+   "cfg": {
+    "net0": "e1000=8E:C5:40:8C:9D:CF,bridge=vmbr0,firewall=1",
+    "ide2": "none,media=cdrom",
+    "tpmstate0": "NAS1:119/vm-119-disk-0.raw,size=4M,version=v2.0",
+    "meta": "creation-qemu=7.2.0,ctime=1686204564",
+    "boot": "order=ide0;ide2;net0",
+    "efidisk0": "NAS1:119/vm-119-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=528K",
+    "scsihw": "virtio-scsi-single",
+    "vmgenid": "e9a3866e-cd3c-4b96-9708-020164cc3ab5",
+    "machine": "pc-q35-7.2",
+    "sockets": 1,
+    "numa": 0,
+    "name": "vm119",
+    "onboot": 1,
+    "smbios1": "uuid=a5f35920-5e0c-4a73-bd9c-386242211d26",
+    "bios": "ovmf",
+    "cores": 4,
+    "memory": "17000",
+    "ostype": "win11",
+    "ide0": "NAS1:119/vm-119-disk-1.qcow2,size=200G"
+   }
+  },
+  {
+   "node": "pve2",
+   "vmid": 114,
+   "status": "stopped",
+   "cfg": {
+    "boot": "order=ide0;ide2;net0",
+    "ide2": "NFS10G:iso/install.iso,media=cdrom,size=713360K",
+    "ide0": "NFS10G:114/vm-114-disk-0.qcow2,size=40G",
+    "numa": 0,
+    "machine": "pc-i440fx-8.0",
+    "ostype": "wxp",
+    "vmgenid": "8d5eeb2b-0e17-4a2a-841d-936cd2f5e14c",
+    "cores": 1,
+    "smbios1": "uuid=a208d757-4999-4700-8a3a-ef27c51452ab",
+    "sockets": 1,
+    "name": "vm114",
+    "meta": "creation-qemu=8.0.2,ctime=1692942144",
+    "cpu": "x86-64-v2-AES",
+    "memory": "4096",
+    "net0": "rtl8139=A2:E6:B4:66:D5:2C,bridge=vmbr0,firewall=1"
+   }
+  }
+ ],
+ "nodes": {
+  "pve1": {
+   "cpus": 24,
+   "model": "Intel(R) Xeon(R) CPU E5-2630 0 @ 2.30GHz"
+  },
+  "pve3": {
+   "cpus": 24,
+   "model": "Intel(R) Xeon(R) CPU E5-2640 0 @ 2.50GHz"
+  },
+  "pve4": {
+   "cpus": 48,
+   "model": "Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz"
+  },
+  "pve2": {
+   "cpus": 32,
+   "model": "Intel(R) Xeon(R) CPU E5-2630 v3 @ 2.40GHz"
+  }
+ }
+}

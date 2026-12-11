@@ -45,9 +45,12 @@ def valid_mac(mac: str | None) -> str | None:
     return mac.strip().replace("-", ":").lower()
 
 
-def cpu_topology(cpus: int, cores_per_socket: int) -> tuple[int, int]:
-    """(sockets, cores) that always add up to exactly `cpus`."""
+def cpu_topology(cpus: int, cores_per_socket: int, keep: bool = False) -> tuple[int, int]:
+    """(sockets, cores) that always add up to exactly `cpus`. One socket unless `keep` asks for the source's layout:
+    VMware's sockets mean nothing on Proxmox, and several sockets without NUMA only confuse the guest's scheduler."""
     cpus = max(1, int(cpus or 1))
+    if not keep:
+        return 1, cpus
     cps = max(1, int(cores_per_socket or cpus))
     if cps > cpus or cpus % cps:
         return 1, cpus

@@ -166,6 +166,7 @@ QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:
 #log {{ background: #F8FAFC; border: 1px solid {BORDER}; border-radius: 10px; padding: 8px 10px;
         font-family: "Ubuntu Mono", "JetBrains Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; font-size: 9.5pt; }}
 QSplitter::handle {{ background: transparent; }}
+#report {{ background: white; border: 1px solid {BORDER}; border-radius: 10px; padding: 6px 12px; }}
 
 /* ---------- banners ---------- */
 #banner_ok, #banner_warn, #banner_fail, #banner_info {{ border-radius: 10px; padding: 10px 14px; }}

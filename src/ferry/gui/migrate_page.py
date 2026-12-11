@@ -305,9 +305,24 @@ class MigratePage(QWidget):
         for n in ("virtio", "e1000e", "e1000", "vmxnet3"):
             self.nic_model.addItem(n, n)
         self.disk_fmt = QComboBox()
-        self.disk_fmt.addItem("Automatic (qcow2 on NFS/file storage)", None)
+        self.disk_fmt.addItem("Automatic (qcow2 on NFS)", None)
         self.disk_fmt.setItemData(0, "qcow2 on NFS and directory storage so snapshots work; the native format elsewhere", Qt.ToolTipRole)
-        self.disk_fmt.addItem("raw (faster on NFS, but no snapshots)", "raw")
+        self.disk_fmt.addItem("raw (faster, no VM snapshots)", "raw")
+        from .. import prefs
+
+        i = self.disk_fmt.findData(prefs.get("disk_format"))
+        self.disk_fmt.setCurrentIndex(max(i, 0))
+        self.fmt_hint = QLabel()
+        self.fmt_hint.setObjectName("hint")
+        self.fmt_hint.setWordWrap(True)
+        self.fmt_box = QWidget()
+        fb = QVBoxLayout(self.fmt_box)
+        fb.setContentsMargins(0, 0, 0, 0)
+        fb.setSpacing(4)
+        fb.addWidget(self.disk_fmt)
+        fb.addWidget(self.fmt_hint)
+        self.disk_fmt.currentIndexChanged.connect(self._fmt_changed)
+        self._fmt_changed(remember=False)
         self.hv_nic = QComboBox()
         self.hv_nic.addItem("Automatic (legacy adapter for old guests)", None)
         self.hv_nic.addItem("Synthetic (needs integration services)", False)
@@ -332,7 +347,7 @@ class MigratePage(QWidget):
         f1.addRow("Disk bus", self.disk_bus)
         f1.addRow("Network card", self.nic_model)
         f1.addRow("Network adapter", self.hv_nic)
-        f1.addRow("Disk format", self.disk_fmt)
+        f1.addRow("Disk format", self.fmt_box)
         left = QWidget()
         left.setLayout(f1)
 
@@ -381,6 +396,10 @@ class MigratePage(QWidget):
         self.keep_partial.setChecked(True)
         self.keep_staging = QCheckBox("Keep the temporary disk copies on the Proxmox node")
         self.used_size = QCheckBox("Check space against real usage instead of full disk size")
+        self.keep_sockets = QCheckBox("Keep the source's CPU socket layout")
+        self.keep_sockets.setToolTip("Off (recommended): one socket with all the vCPUs as cores. VMware's socket count means "
+                                     "nothing on Proxmox. Tick it only for software licensed per socket; NUMA is then "
+                                     "turned on.")
         self.direct = QCheckBox("Read disks straight from the ESXi host (faster)")
         self.direct.setChecked(True)
         self.direct.setToolTip("vCenter issues a one-time ticket so the Proxmox node reads each disk from the ESXi host that "
@@ -414,7 +433,7 @@ class MigratePage(QWidget):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         for cb in (self.keep_mac, self.shutdown, self.direct, self.checksum, self.verify_conv, self.fast, self.boot_test,
-                   self.rollback, self.keep_partial, self.keep_staging, self.used_size):
+                   self.rollback, self.keep_partial, self.keep_staging, self.used_size, self.keep_sockets):
             rl.addWidget(cb)
         rl.addLayout(mrow)
         rl.addWidget(self.limit_row)
@@ -466,7 +485,7 @@ class MigratePage(QWidget):
                 item.setEnabled(not uefi)
             if uefi and self.hv_nic.currentIndex() == 2:
                 self.hv_nic.setCurrentIndex(0)
-        f.setRowVisible(self.disk_fmt, is_px)
+        f.setRowVisible(self.fmt_box, is_px)
         ref = self._win_ref()
         is_win = ref is not None
         self.win_card.setVisible(is_px and is_win)
@@ -494,6 +513,7 @@ class MigratePage(QWidget):
         self.checksum.setVisible(is_px and src_t == "vmware")
         self.direct.setVisible(is_px and src_t == "vmware")
         self.fast.setVisible(is_px)
+        self.keep_sockets.setVisible(is_px)
         self.limit_row.setVisible(is_px and src_t == "vmware")
         self.verify_conv.setVisible(is_hv)
         if is_hv:
@@ -573,12 +593,24 @@ class MigratePage(QWidget):
             direct_esxi=self.direct.isChecked(),
             fast_verify=self.fast.isChecked() and not is_hv,
             limit_mbps=self.limit.value() if not is_hv else 0,
+            keep_sockets=self.keep_sockets.isChecked() and not is_hv,
             disk_format=None if is_hv else self.disk_fmt.currentData(),
             win=None if (is_hv or not self.win_on.isChecked()) else WinProfile(
                 enabled=True, cpu_type=self.win_cpu.currentData(), onboot=self.win_onboot.isChecked(),
                 add_tpm=self.win_tpm.isChecked() and self.win_tpm.isVisible(),
                 prepare_virtio=self.win_virtio.isChecked() and self.win_virtio.isVisible()),
         )
+
+    def _fmt_changed(self, *_, remember: bool = True):
+        raw = self.disk_fmt.currentData() == "raw"
+        self.fmt_hint.setText("Faster for databases and small random writes. Proxmox can't take VM snapshots on NFS "
+                              "with raw: back up with PBS instead." if raw else
+                              "qcow2 on NFS, so VM snapshots work. On ZFS-backed storage it is copy-on-write twice, "
+                              "which slows small random writes: choose raw for busy servers.")
+        if remember:
+            from .. import prefs
+
+            prefs.put("disk_format", self.disk_fmt.currentData())
 
     def _route_ok(self) -> bool:
         s, d = self.src_combo.currentData(), self.dst_combo.currentData()

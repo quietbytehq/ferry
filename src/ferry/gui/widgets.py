@@ -12,7 +12,7 @@ from .icons import icon, icon_path, pixmap
 from .textsafe import plain_tip  # noqa: F401  (re-exported)
 from .style import AMBER, BORDER_STRONG, FAINT, GREEN, MUTED, NAVY, RED, TEAL, TEAL_DARK, TEXT, TONES
 
-STATUS_ICON = {OK: ("ok", GREEN), WARN: ("warn", AMBER), FAIL: ("fail", RED)}
+STATUS_ICON = {OK: ("ok", GREEN), WARN: ("warn", AMBER), FAIL: ("fail", RED), "info": ("info", "#2F7FD8")}
 BADGE_ROLE = Qt.UserRole + 7     # (tone) -> drawn as a rounded pill
 
 

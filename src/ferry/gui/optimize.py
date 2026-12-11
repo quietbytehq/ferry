@@ -1,0 +1,255 @@
+"""Optimize page: a read-only performance audit of the VMs already on a Proxmox cluster."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSplitter, QTextBrowser,
+    QVBoxLayout, QWidget,
+)
+
+from .. import config as cfg
+from ..audit import BAD, FIXES, INFO, OK, WARN, VMAudit, audit_cluster
+from ..connectors import connect
+from . import workers
+from html import escape
+
+from .icons import icon, icon_path
+from .textsafe import plain_tip
+from .style import AMBER, BLUE, FAINT, GREEN, MUTED, RED
+from .widgets import Banner, EmptyState, badge, card, cell, page_header, set_icon, subhead, table
+
+ICONS = {OK: ("ok", GREEN), INFO: ("info", BLUE), WARN: ("warn", AMBER), BAD: ("fail", RED)}
+
+
+def job_audit(ep):
+    with connect(ep) as c:
+        vms, nodes = c.audit_data()
+    audits, load = audit_cluster(vms, nodes)
+    return audits, load, nodes
+
+
+class OptimizePage(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.endpoints: dict[str, cfg.Endpoint] = {}
+        self.audits: list[VMAudit] = []
+        self.load: dict = {}
+
+        self.src = QComboBox()
+        self.src.setMinimumWidth(240)
+        self.src.currentIndexChanged.connect(lambda *_: self._run())
+        self.refresh = set_icon(QPushButton("Audit again"), "refresh")
+        self.refresh.clicked.connect(self._run)
+        self.export_btn = set_icon(QPushButton("Export to Excel…"), "folder")
+        self.export_btn.clicked.connect(self._export)
+        self.export_btn.setEnabled(False)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search VMs…")
+        self.search.addAction(icon("search", "#97A3AF", 16), QLineEdit.LeadingPosition)
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        top = QHBoxLayout()
+        lbl = QLabel("Cluster")
+        lbl.setObjectName("muted")
+        top.addWidget(lbl)
+        top.addWidget(self.src)
+        top.addWidget(self.refresh)
+        top.addWidget(self.export_btn)
+        top.addStretch()
+        top.addWidget(self.search)
+
+        self.banner = Banner()
+        self.hosts = QLabel()
+        self.hosts.setObjectName("hint")
+        self.hosts.setWordWrap(True)
+        self.hosts.setTextFormat(Qt.PlainText)
+        self.vm_table = table(["VM", "Node / ID", "OS", "State", "Verdict", "Issues"], stretch_col=5)
+        self.vm_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.vm_table.itemSelectionChanged.connect(self._selected)
+
+        self.detail_title = QLabel("")
+        self.detail_title.setObjectName("sectiontitle")
+        self.detail_title.setTextFormat(Qt.PlainText)
+        self.findings = QTextBrowser()
+        self.findings.setObjectName("report")
+        self.findings.setOpenLinks(False)
+        self.fix_lbl = QLabel("")
+        self.fix_lbl.setWordWrap(True)
+        self.fix_lbl.setTextFormat(Qt.PlainText)
+        self.fix_note = QLabel("Ferry only reads settings here. Making these changes from this page comes in the next "
+                               "version; until then the list works as a checklist for the Proxmox web interface.")
+        self.fix_note.setObjectName("hint")
+        self.fix_note.setWordWrap(True)
+
+        detail = QWidget()
+        dl = QVBoxLayout(detail)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(8)
+        dl.addWidget(self.detail_title)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(self.findings, 3)
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        side.addWidget(subhead("Recommended changes"))
+        side.addWidget(self.fix_lbl)
+        side.addStretch()
+        side.addWidget(self.fix_note)
+        row.addLayout(side, 2)
+        dl.addLayout(row, 1)
+        self.detail = detail
+        detail.hide()
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.vm_table)
+        split.addWidget(detail)
+        split.setSizes([250, 420])
+        split.setChildrenCollapsible(False)
+
+        self.empty = EmptyState("zap", "No Proxmox cluster yet",
+                                "Add your Proxmox cluster on the Connections page. Ferry then reads every VM's settings and "
+                                "shows what slows it down. Nothing is changed.")
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
+        lay.addWidget(self.banner)
+        lay.addWidget(self.hosts)
+        lay.addWidget(split, 1)
+        lay.addWidget(self.empty, 1)
+        self.body = w
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(34, 28, 34, 24)
+        root.setSpacing(16)
+        root.addWidget(page_header("Optimize VMs", "A read-only check of every VM on your Proxmox cluster: what slows it "
+                                                   "down and what to change."))
+        root.addWidget(card(w), 1)
+        self._ran_for = None
+
+    # -------------------------------------------------------------- data
+    def set_endpoints(self, endpoints: dict[str, cfg.Endpoint]):
+        self.endpoints = endpoints
+        cur = self.src.currentData()
+        self.src.blockSignals(True)
+        self.src.clear()
+        for ep in sorted(endpoints.values(), key=lambda e: e.name):
+            if ep.type == "proxmox":
+                self.src.addItem(ep.name, ep.name)
+        i = self.src.findData(cur)
+        self.src.setCurrentIndex(i if i >= 0 else 0)
+        self.src.blockSignals(False)
+        has = self.src.count() > 0
+        self.empty.setVisible(not has)
+        for wdg in (self.vm_table, self.detail, self.hosts, self.refresh, self.export_btn, self.search, self.src):
+            wdg.setVisible(has and wdg is not self.detail)
+        if not has:
+            self.banner.hide()
+
+    def showEvent(self, e):  # audit when the page is first opened, not at start-up
+        super().showEvent(e)
+        if self.src.count() and self._ran_for != self.src.currentData():
+            self._run()
+
+    def _run(self):
+        name = self.src.currentData()
+        if not name or not self.isVisible():
+            return
+        self._ran_for = name
+        self.refresh.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.vm_table.setRowCount(0)
+        self.detail.hide()
+        self.banner.show_msg("info", f"Reading the settings of every VM on {name}… (read-only)")
+        workers.start(job_audit, self.endpoints[name], on_done=self._show, on_error=self._error)
+
+    def _error(self, e):
+        self.refresh.setEnabled(True)
+        self.banner.show_msg("fail", f"Could not read the cluster. {e}")
+
+    def _show(self, res):
+        self.audits, self.load, _nodes = res
+        self.refresh.setEnabled(True)
+        self.export_btn.setEnabled(bool(self.audits))
+        t = self.vm_table
+        t.setRowCount(0)
+        for i, a in enumerate(self.audits):
+            t.insertRow(i)
+            nb, nw = a.count(BAD), a.count(WARN)
+            issues = ", ".join(x for x in (f"{nb} problem{'s' * (nb > 1)}" if nb else "",
+                                           f"{nw} warning{'s' * (nw > 1)}" if nw else "") if x) or "none"
+            row = [cell(a.name, data=i, bold=True), cell(f"{a.node} / {a.vmid}"),
+                   cell({"Windows (legacy)": "Windows (old)"}.get(a.os, a.os)),
+                   cell("running" if a.state == "running" else a.state, None if a.state == "running" else MUTED),
+                   badge(a.verdict, a.tone), cell(issues, RED if nb else (None if nw else MUTED))]
+            for c, it in enumerate(row):
+                t.setItem(i, c, it)
+        win = [a for a in self.audits if a.os == "Windows"]
+        need = sum(1 for a in self.audits if a.tone == "fail")
+        could = sum(1 for a in self.audits if a.tone == "warn")
+        self.banner.show_msg("warn" if need else ("info" if could else "ok"),
+                             f"{len(self.audits)} VMs ({len(win)} Windows): {need} need work, {could} could be better. "
+                             "Select a VM to see why. Nothing has been changed.")
+        parts = []
+        for n, (used, th) in sorted(self.load.items()):
+            r = used / th if th else 0
+            parts.append(f"{n} {used}/{th} ({r:.1f}×{', busy' if r > 1.5 else ''}{', overloaded' if r > 3 else ''})")
+        self.hosts.setText("Running vCPUs / host threads:   " + "   ·   ".join(parts))
+        self._filter(self.search.text())
+        if self.audits:
+            t.selectRow(0)
+
+    def _filter(self, text):
+        text = text.lower().strip()
+        for r in range(self.vm_table.rowCount()):
+            self.vm_table.setRowHidden(r, bool(text) and text not in self.vm_table.item(r, 0).text().lower())
+
+    def _selected(self):
+        rows = self.vm_table.selectionModel().selectedRows()
+        if not rows:
+            self.detail.hide()
+            return
+        a = self.audits[self.vm_table.item(rows[0].row(), 0).data(Qt.UserRole)]
+        self.detail.show()
+        self.detail_title.setText(f"{a.name}  ·  VM {a.vmid} on {a.node}  ·  {a.os}  ·  {a.verdict}")
+        order = {BAD: 0, WARN: 1, INFO: 2, OK: 3}
+        rows = []
+        for f in sorted(a.findings, key=lambda f: order.get(f.status, 9)):
+            name, col = ICONS.get(f.status, ICONS[INFO])
+            adv = f'<br><span style="color:{MUTED}">{escape(f.advice)}</span>' if f.advice else ""
+            rows.append(f'<tr><td valign="top" style="padding:7px 10px 7px 2px"><img src="{icon_path(name, col, 2.2)}" '
+                        f'width="17" height="17"></td><td style="padding:6px 0"><b>{escape(f.setting)}</b>'
+                        f'<span style="color:{FAINT}"> · </span>{escape(f.now)}{adv}</td></tr>')
+        self.findings.setHtml(f'<table cellspacing="0" width="100%">{"".join(rows)}</table>')
+        self.findings.verticalScrollBar().setValue(0)
+        if a.os == "Windows (legacy)":
+            self.fix_lbl.setText("None. This Windows version has no current VirtIO drivers, so it stays on IDE/SATA and "
+                                 "an emulated network card.")
+        elif a.fixes:
+            self.fix_lbl.setText("\n".join(f"•  {FIXES[x][0]}" + ("" if FIXES[x][1] else "   (optional: can trigger Windows "
+                                                                                   "re-activation or affect per-socket licences)"
+                                                                if a.os == "Windows" and x in ("cpu", "sockets") else "")
+                                           for x in a.fixes))
+        else:
+            self.fix_lbl.setText("Nothing to change.")
+
+    def _export(self):
+        if not self.audits:
+            return
+        from .. import xlsx
+        from ..audit import DETAIL_WIDTHS, SUMMARY_WIDTHS, export_rows
+
+        name = f"ferry-audit-{self.src.currentData()}.xlsx".replace(" ", "-")
+        path, _ = QFileDialog.getSaveFileName(self, "Export the audit", name, "Excel workbook (*.xlsx)")
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        summ, det, host = export_rows(self.audits, self.load)
+        try:
+            xlsx.write_book(path, [("VMs", summ, SUMMARY_WIDTHS, (0,)), ("Findings", det, DETAIL_WIDTHS, (0,)),
+                                   ("Hosts", host, [10, 14, 22, 8, 12], (0,))])
+            self.banner.show_msg("ok", f"Saved the audit of {len(self.audits)} VMs to {path}")
+        except OSError as e:
+            self.banner.show_msg("fail", f"Could not save the file. {e}")

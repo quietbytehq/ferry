@@ -68,6 +68,27 @@ class ProxmoxConnector(Connector):
             })
         return sorted(out, key=lambda n: n["name"])
 
+    def audit_data(self) -> tuple[list[dict], dict[str, dict]]:
+        """Read-only: every QEMU VM on the cluster with its config, and each online node's threads and CPU model."""
+        nodes: dict[str, dict] = {}
+        for r in self.api.cluster.resources.get(type="node"):
+            if r.get("status") != "online":
+                continue
+            try:
+                ci = self.api.nodes(r["node"]).status.get().get("cpuinfo", {})
+                nodes[r["node"]] = {"cpus": int(ci.get("cpus") or r.get("maxcpu", 0)), "model": ci.get("model", ""),
+                                    "flags": ci.get("flags", "")}
+            except Exception:  # noqa: BLE001
+                nodes[r["node"]] = {"cpus": int(r.get("maxcpu", 0)), "model": "", "flags": ""}
+        vms = []
+        for r in self.api.cluster.resources.get(type="vm"):
+            if r.get("type") != "qemu" or r.get("node") not in nodes:
+                continue
+            cfg = self.api.nodes(r["node"]).qemu(r["vmid"]).config.get()
+            cfg.pop("digest", None)
+            vms.append({"node": r["node"], "vmid": int(r["vmid"]), "status": r.get("status", ""), "cfg": cfg})
+        return vms, nodes
+
     def cluster_quorate(self) -> tuple[bool, str]:
         status = self.api.cluster.status.get()
         cl = [e for e in status if e.get("type") == "cluster"]
@@ -90,6 +111,12 @@ class ProxmoxConnector(Connector):
     @property
     def ssh_host(self) -> str:
         return self._ssh_host
+
+    def running_vcpus(self, node: str | None = None) -> int:
+        """vCPUs of the VMs running on a node now."""
+        node = node or self.node
+        return sum(int(r.get("maxcpu", 0) or 0) for r in self.api.cluster.resources.get(type="vm")
+                   if r.get("node") == node and r.get("status") == "running" and r.get("type") == "qemu")
 
     def node_status(self) -> dict:
         st = self.api.nodes(self.node).status.get()
@@ -179,10 +206,10 @@ class ProxmoxConnector(Connector):
         return int(self.api.cluster.nextid.get())
 
     def create_vm(self, vmid: int, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool,
-                  extra: dict | None = None) -> None:
+                  extra: dict | None = None, keep_sockets: bool = False) -> None:
         from ..naming import cpu_topology, proxmox_name, proxmox_ostype, valid_mac
 
-        sockets, cores = cpu_topology(spec.cpus, spec.cores_per_socket)
+        sockets, cores = cpu_topology(spec.cpus, spec.cores_per_socket, keep_sockets)
         params: dict = {
             "vmid": vmid,
             "name": proxmox_name(spec.name),
@@ -195,6 +222,8 @@ class ProxmoxConnector(Connector):
             "agent": "enabled=1",
             "description": f"Migrated by Ferry from {spec.platform} ({spec.guest_id})",
         }
+        if sockets > 1:
+            params["numa"] = 1   # several sockets: give the guest the matching NUMA layout
         if spec.firmware == Firmware.UEFI:
             params["bios"] = "ovmf"
             params["machine"] = "q35"
@@ -207,13 +236,13 @@ class ProxmoxConnector(Connector):
         self.wait_unlocked(vmid)
 
     def create_vm_retry(self, spec: VMSpec, storage: str, bridge: str, nic_model: str, keep_mac: bool,
-                        extra: dict | None = None, tries: int = 5) -> int:
+                        extra: dict | None = None, tries: int = 5, keep_sockets: bool = False) -> int:
         """Create the VM on the next free ID, retrying if another migration took that ID first."""
         last = None
         for _ in range(tries):
             vmid = self.next_vmid()
             try:
-                self.create_vm(vmid, spec, storage, bridge, nic_model, keep_mac, extra)
+                self.create_vm(vmid, spec, storage, bridge, nic_model, keep_mac, extra, keep_sockets)
                 return vmid
             except Exception as e:  # noqa: BLE001
                 if "already exists" not in str(e):

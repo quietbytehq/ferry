@@ -81,12 +81,13 @@ def vm_params(spec: VMSpec, prof: WinProfile, storage: str) -> dict:
 
 
 def disk_opts(bus: str) -> str:
-    """Per-disk options: TRIM + SSD on every bus; IO thread only on VirtIO SCSI."""
-    return ",discard=on,ssd=1" + (",iothread=1" if bus == "scsi" else "")
+    """Per-disk options: no host cache (the safe default, said explicitly), TRIM + SSD on every bus, IO thread only
+    on VirtIO SCSI."""
+    return ",cache=none,discard=on,ssd=1" + (",iothread=1" if bus == "scsi" else "")
 
 
 def describe(spec: VMSpec, prof: WinProfile, storage: str) -> str:
-    bits = [f"OS type {windows_ostype(spec.guest_id)}", "agent on", "ballooning off", "discard + SSD emulation",
+    bits = [f"OS type {windows_ostype(spec.guest_id)}", "agent on", "ballooning off", "no host cache", "discard + SSD emulation",
             f"CPU {prof.cpu_type}"]
     if prof.onboot:
         bits.append("start at boot")

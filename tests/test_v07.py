@@ -57,9 +57,9 @@ def test_mac_validation():
 def test_cpu_topology_keeps_all_vcpus():
     from ferry.naming import cpu_topology
 
-    assert cpu_topology(3, 2) == (1, 3)
-    assert cpu_topology(4, 2) == (2, 2)
-    assert cpu_topology(4, 8) == (1, 4)
+    assert cpu_topology(3, 2, keep=True) == (1, 3)
+    assert cpu_topology(4, 2, keep=True) == (2, 2)
+    assert cpu_topology(4, 8, keep=True) == (1, 4)
 
 
 def test_ostype_without_profile():

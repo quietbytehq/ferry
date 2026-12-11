@@ -67,6 +67,7 @@ class Options:
     direct_esxi: bool = True          # vCenter source: read disks straight from the ESXi host (vCenter ticket)
     fast_verify: bool = False         # only the checksum taken while copying + size; skip the read-back passes
     limit_mbps: int = 0               # cap the copy at this many MB/s (0 = no limit)
+    keep_sockets: bool = False        # Proxmox: keep the source's socket layout (default: one socket, all cores)
     resume: dict | None = None        # set by Resume: {"vmid": <id or Hyper-V folder>, "done": {"0": {...}}}
 
     def win_on(self, spec: VMSpec) -> bool:
@@ -188,6 +189,18 @@ def _remaining(spec: VMSpec, opt: Options) -> VMSpec:
     return replace(spec, disks=[d for i, d in enumerate(spec.disks) if str(i) not in done]) if done else spec
 
 
+def overcommit_check(running: int, new: int, threads: int, node: str) -> Check:
+    """vCPUs of the running VMs plus the new one, against the node's threads: busy above 1.5x, too much above 3x."""
+    total = running + new
+    ratio = total / threads if threads else 0
+    text = (f"{running} vCPUs running + {new} for this VM = {total} on {threads} threads ({ratio:.1f}×)")
+    if ratio > 3:
+        return Check(f"vCPU load on {node}", FAIL, text + ": the VMs will wait for CPU time. Pick a quieter node")
+    if ratio > 1.5:
+        return Check(f"vCPU load on {node}", WARN, text + ": busy, VMs may slow each other down")
+    return Check(f"vCPU load on {node}", OK, text)
+
+
 def cpu_mem_checks(spec: VMSpec, cpus: int, mem_total: int, mem_free: int, where: str) -> list[Check]:
     need = spec.memory_mb * 1024 * 1024
     out = [Check("CPU on destination", OK if spec.cpus <= cpus else FAIL,
@@ -237,6 +250,8 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
     pf.add(Check("Target node online", OK, f"{dst.node} ({dst.ssh_host})"))
     ns = dst.node_status()
     pf.add(*cpu_mem_checks(spec, ns["cpus"], ns["mem_total"], ns["mem_free"], f"node {dst.node}"))
+    running, err = _safe(f"vCPU load on {dst.node}", dst.running_vcpus)
+    pf.add(err or overcommit_check(running, spec.cpus, ns["cpus"], dst.node))
 
     pools = {p.name: p for p in dst.storage()}
     if opt.storage not in pools:
@@ -667,7 +682,7 @@ def _run_proxmox(src, dst, spec: VMSpec, opt: Options, ev: Events, rep: Report) 
     else:
         ev.stage(f"Creating VM {spec.name} on {dst.node}")
         vmid = dst.create_vm_retry(spec, opt.storage, opt.bridge, opt.nic_for(spec), opt.keep_mac,
-                                   extra=vm_params(spec, opt.win, opt.storage) if win else None)
+                                   extra=vm_params(spec, opt.win, opt.storage) if win else None, keep_sockets=opt.keep_sockets)
         rep.vmid = vmid
         ev.log(f"Created VM {vmid} ({spec.name})", "ok")
         if win:

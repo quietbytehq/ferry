@@ -216,7 +216,7 @@ def test_windows_vm_params():
     p = vm_params(spec, WinProfile(add_tpm=True, cpu_type="host"), "local-lvm")
     assert p["ostype"] == "win10" and p["balloon"] == 0 and p["cpu"] == "host" and p["onboot"] == 1
     assert p["tpmstate0"] == "local-lvm:1,version=v2.0"
-    assert disk_opts("sata") == ",discard=on,ssd=1" and disk_opts("scsi").endswith(",iothread=1")
+    assert disk_opts("sata") == ",cache=none,discard=on,ssd=1" and disk_opts("scsi").endswith(",iothread=1")
 
 
 def test_host_health_checks():

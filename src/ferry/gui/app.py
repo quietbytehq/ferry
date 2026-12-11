@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QButtonGroup, QHBoxLayout, QLabel, Q
 from .. import __version__
 from .connections import ConnectionsPage
 from .history import HistoryPage
+from .optimize import OptimizePage
 from .migrate_page import MigratePage
 from .icons import icon
 from .style import QSS, force_light
@@ -30,12 +31,14 @@ class MainWindow(QMainWindow):
         self.connections = ConnectionsPage()
         self.migrate = MigratePage()
         self.history = HistoryPage()
+        self.optimize = OptimizePage()
         self.pages = QStackedWidget()
         self.pages.setObjectName("content")
-        for p in (self.migrate, self.connections, self.history):
+        for p in (self.migrate, self.connections, self.history, self.optimize):
             self.pages.addWidget(p)
 
         self.connections.changed.connect(lambda: self.migrate.set_endpoints(self.connections.endpoints))
+        self.connections.changed.connect(lambda: self.optimize.set_endpoints(self.connections.endpoints))
         self.migrate.finished.connect(self.history.reload)
         self.history.resume_requested.connect(self._resume)
 
@@ -73,7 +76,8 @@ class MainWindow(QMainWindow):
         self.group = QButtonGroup(self)
         for i, (label, ic, page) in enumerate([("Migrate", "migrate", self.migrate),
                                                ("Connections", "server", self.connections),
-                                               ("History", "history", self.history)]):
+                                               ("History", "history", self.history),
+                                               ("Optimize", "zap", self.optimize)]):
             b = QPushButton(label)
             b.setObjectName("navbtn")
             b.setCheckable(True)
@@ -114,6 +118,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self.migrate.set_endpoints(self.connections.endpoints)
+        self.optimize.set_endpoints(self.connections.endpoints)
         self._update_foot()
         # first run: start on Connections so the user can add hosts
         self.show_page(self.migrate if self.connections.endpoints else self.connections)
@@ -138,7 +143,7 @@ class MainWindow(QMainWindow):
 
     def show_page(self, page):
         self.pages.setCurrentWidget(page)
-        idx = [self.migrate, self.connections, self.history].index(page)
+        idx = [self.migrate, self.connections, self.history, self.optimize].index(page)
         self.group.button(idx).setChecked(True)
         if page is self.history:
             self.history.reload()
