@@ -343,6 +343,14 @@ class ProxmoxConnector(Connector):
             return False
 
     # ---- config / agent / tasks -----------------------------------------------
+    def pending(self, vmid: int) -> list[str]:
+        """Config keys whose change waits for the VM's next full power-off and start."""
+        out = []
+        for item in self.api.nodes(self.node).qemu(vmid).pending.get():
+            if "pending" in item or item.get("delete"):
+                out.append(str(item.get("key")))
+        return out
+
     def config(self, vmid: int) -> dict:
         return self.api.nodes(self.node).qemu(vmid).config.get()
 
@@ -353,7 +361,24 @@ class ProxmoxConnector(Connector):
             self.wait_unlocked(vmid)
 
     def shutdown(self, vmid: int, timeout: int = 300) -> None:
-        self.api.nodes(self.node).qemu(vmid).status.shutdown.post(timeout=timeout, forceStop=0)
+        """Clean shutdown. With the guest agent switched on in the config Proxmox only asks the agent, so a VM whose
+        agent is switched on but not installed (common after a VMware move) would never stop: press the virtual
+        power button (ACPI) instead, as Proxmox does when the agent is off."""
+        vm = self.api.nodes(self.node).qemu(vmid)
+        try:
+            current = vm.config.get(current=1)
+        except Exception:  # noqa: BLE001
+            current = {}
+        agent = str(current.get("agent", "0") or "0")
+        if (agent.startswith("1") or "enabled=1" in agent) and not self.agent_ping(vmid):
+            try:
+                vm.monitor.post(command="system_powerdown")
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(
+                    f"VM {vmid}: the guest agent is switched on but doesn't answer, and the power button could not be "
+                    f"pressed ({str(e)[:120]}). Shut Windows down from inside the VM, then try again") from e
+        else:
+            vm.status.shutdown.post(timeout=timeout, forceStop=0)
         deadline = time.time() + timeout + 30
         while time.time() < deadline:
             if self.status(vmid) == "stopped":
@@ -376,7 +401,7 @@ class ProxmoxConnector(Connector):
     def iso_storages(self) -> list[str]:
         out = [s["storage"] for s in self.api.nodes(self.node).storage.get(enabled=1, content="iso")]
         if not out:
-            raise RuntimeError(f"No storage on {self.node} allows ISO images")
+            raise RuntimeError(f"No storage on {self.node} holds ISO images. In Proxmox, Datacenter → Storage: add one or tick \"ISO image\" under Content on an existing storage, then try again")
         return out
 
     def find_iso(self, storage: str, prefix: str) -> str | None:
@@ -385,6 +410,40 @@ class ProxmoxConnector(Connector):
             if name.lower().startswith(prefix.lower()) and name.lower().endswith(".iso"):
                 return item["volid"]
         return None
+
+    def find_iso_anywhere(self, prefix: str) -> str | None:
+        """An ISO whose name starts with `prefix` on any ISO storage this node can reach (newest name wins)."""
+        found = []
+        for st in self.iso_storages():
+            try:
+                hit = self.find_iso(st, prefix)
+            except Exception:  # noqa: BLE001  (a storage that doesn't answer, e.g. an NFS server that is down)
+                continue
+            if hit:
+                found.append(hit)
+        return sorted(found, key=lambda v: v.split("/")[-1])[-1] if found else None
+
+    def upload_iso(self, storage: str, path, filename: str) -> str:
+        """Upload an ISO from this computer to an ISO storage; returns the task id."""
+        with open(path, "rb") as f:
+            return self.api.nodes(self.node).storage(storage).upload.post(content="iso", filename=(filename, f))
+
+    def backup_storages(self) -> list[tuple[str, str]]:
+        """(storage, type) of the storages that take backups, Proxmox Backup Server first."""
+        out = [(s["storage"], s.get("type", "")) for s in self.api.nodes(self.node).storage.get(enabled=1, content="backup")]
+        return sorted(out, key=lambda x: (x[1] != "pbs", x[0]))
+
+    def backup(self, vmid: int, storage: str, ev=None) -> str:
+        """Back up a VM with vzdump in stop mode; waits and returns the backup's volume id."""
+        started = time.time()
+        upid = self.api.nodes(self.node).vzdump.post(vmid=vmid, storage=storage, mode="stop", compress="zstd",
+                                                     notes_template="Ferry: before Optimize ({{guestname}})")
+        self.wait_task(upid, timeout=6 * 3600, ev=ev)
+        items = [c for c in self.api.nodes(self.node).storage(storage).content.get(content="backup", vmid=vmid)
+                 if int(c.get("ctime", 0)) >= int(started) - 120]
+        if not items:
+            raise RuntimeError(f"The backup task finished but no new backup of VM {vmid} shows on {storage}")
+        return max(items, key=lambda c: int(c.get("ctime", 0)))["volid"]
 
     def download_iso(self, storage: str, url: str, filename: str) -> str:
         return self.api.nodes(self.node).storage(storage)("download-url").post(content="iso", url=url, filename=filename)

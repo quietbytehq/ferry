@@ -99,22 +99,85 @@ def describe(spec: VMSpec, prof: WinProfile, storage: str) -> str:
 
 
 # --------------------------------------------------------------------------- phase 1 helpers
-def prepare_virtio(dst, vmid: int, storage: str, prof: WinProfile, ev: Events) -> str:
-    """Attach the virtio-win ISO and a temporary VirtIO SCSI disk. Returns the ISO volume id."""
-    iso_store = prof.iso_storage or dst.iso_storages()[0]
-    iso = dst.find_iso(iso_store, "virtio-win")
-    if not iso:
-        ev.stage(f"Downloading virtio-win.iso to {iso_store} on {dst.node} (one time)")
-        upid = dst.download_iso(iso_store, VIRTIO_ISO_URL, VIRTIO_ISO_NAME)
-        dst.wait_task(upid, timeout=3600, ev=ev)
-        iso = f"{iso_store}:iso/{VIRTIO_ISO_NAME}"
+def get_virtio_iso(dst, ev: Events, iso_storage: str | None = None) -> str:
+    """The virtio-win ISO: one already on any ISO storage; else downloaded on this computer and uploaded through the
+    API (the node needs no internet); else downloaded by the node itself. Checked against first use."""
+    iso = dst.find_iso_anywhere("virtio-win")
+    if iso:
+        ev.log(f"Using {iso}", "ok")
+        check_iso(dst, iso, ev)
+        return iso
+    store = iso_storage or dst.iso_storages()[0]
+    try:
+        import tempfile
+
+        import requests
+
+        ev.stage("Downloading virtio-win.iso on this computer (about 900 MB, one time)")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/{VIRTIO_ISO_NAME}"
+            with requests.get(VIRTIO_ISO_URL, stream=True, timeout=60) as r:
+                r.raise_for_status()
+                total, done = int(r.headers.get("content-length", 0)), 0
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        ev.check_cancel()
+                        f.write(chunk)
+                        done += len(chunk)
+                        ev.progress("virtio-win.iso", done, total or done)
+            ev.stage(f"Uploading virtio-win.iso to {store}")
+            dst.wait_task(dst.upload_iso(store, path, VIRTIO_ISO_NAME), timeout=3600, ev=ev)
+    except Exception as e:  # noqa: BLE001
+        ev.log(f"Download on this computer failed ({str(e)[:160]}); asking {dst.node} to download it", "warn")
+        ev.stage(f"Downloading virtio-win.iso to {store} on {dst.node} (one time)")
+        dst.wait_task(dst.download_iso(store, VIRTIO_ISO_URL, VIRTIO_ISO_NAME), timeout=3600, ev=ev)
+    iso = f"{store}:iso/{VIRTIO_ISO_NAME}"
     check_iso(dst, iso, ev)
+    return iso
+
+
+def free_cd_slot(cfg: dict) -> str | None:
+    """A CD drive to put the ISO in: an existing IDE/SATA CD drive, else a free IDE slot (Windows has drivers)."""
+    for k in ("ide2", "ide3", "ide0", "ide1", "sata5", "sata4"):
+        if k in cfg and "media=cdrom" in str(cfg[k]):
+            return k
+    for k in ("ide2", "ide3", "ide0", "ide1"):
+        if k not in cfg:
+            return k
+    return None
+
+
+def prepare_virtio(dst, vmid: int, storage: str | None, prof: WinProfile | None, ev: Events) -> str:
+    """Attach the virtio-win ISO, a temporary VirtIO SCSI disk (so Windows installs the disk driver on real hardware)
+    and turn the guest agent on. Works on any VM. Returns the ISO volume id."""
+    iso = get_virtio_iso(dst, ev, prof.iso_storage if prof else None)
     cfg = dst.config(vmid)
-    cd_slot = "ide2" if "ide2" not in cfg else "ide3"
-    desc = cfg.get("description", "")
-    dst.set_config(vmid, **{cd_slot: f"{iso},media=cdrom", TEMP_SLOT: f"{storage}:1,iothread=1",
-                            "scsihw": "virtio-scsi-single",
-                            "description": (desc + f"\n{MARKER}={TEMP_SLOT};cd={cd_slot}").strip()})
+    cd_slot = free_cd_slot(cfg)
+    if not cd_slot:
+        raise RuntimeError("No free CD drive slot (ide0-ide3 are all disks): add a CD drive in Proxmox first")
+    if not storage:  # the storage of the VM's first disk
+        from .audit import disks
+
+        ds = disks(cfg)
+        storage = ds[0][1].split(":")[0] if ds else None
+    changes = {cd_slot: f"{iso},media=cdrom"}
+    other_scsi = [k for k in cfg if re.fullmatch(r"scsi\d+", k) and k != TEMP_SLOT and "media=cdrom" not in str(cfg[k])]
+    hw = str(cfg.get("scsihw", "lsi"))
+    if storage and TEMP_SLOT not in cfg and (hw.startswith("virtio-scsi") or not other_scsi):
+        changes[TEMP_SLOT] = f"{storage}:1,iothread=1"
+        changes["scsihw"] = "virtio-scsi-single" if not hw.startswith("virtio-scsi") else hw
+    elif other_scsi and not hw.startswith("virtio-scsi"):
+        ev.log("Disks already use the emulated SCSI controller, so no temporary disk is added; "
+               "virtio-win-guest-tools.exe still installs the drivers", "warn")
+    agent = str(cfg.get("agent", "0") or "0")
+    if not (agent.startswith("1") or "enabled=1" in agent):
+        changes["agent"] = "enabled=1"
+    desc = re.sub(rf"\n?{MARKER}=\S*", "", str(cfg.get("description", "")))
+    changes["description"] = (desc + f"\n{MARKER}={TEMP_SLOT if TEMP_SLOT in changes or TEMP_SLOT in cfg else ''};cd={cd_slot}").strip()
+    dst.set_config(vmid, **changes)
+    for k, v in changes.items():
+        if k != "description":
+            ev.log(f"{k}: {v}")
     return iso
 
 
@@ -205,14 +268,14 @@ def windows_tweaks(dst, vmid: int, ev: Events, remove_vmware_tools: bool, power:
     return done
 
 
-def plan_switch(cfg: dict, cpus: int) -> tuple[dict, list[str], str | None]:
+def plan_switch(cfg: dict, cpus: int, disks: bool = True, nics: bool = True) -> tuple[dict, list[str], str | None]:
     """Work out the new config. Returns (changes, keys_to_delete, new_boot)."""
-    changes: dict = {"scsihw": "virtio-scsi-single"}
+    changes: dict = {"scsihw": "virtio-scsi-single"} if disks else {}
     delete: list[str] = []
     used = {int(k[4:]) for k in cfg if re.fullmatch(r"scsi\d+", k) and k != TEMP_SLOT}
     renames: dict[str, str] = {}
     for key in sorted(cfg):
-        if not re.fullmatch(r"(sata|ide)\d+", key):
+        if not disks or not re.fullmatch(r"(sata|ide)\d+", key):
             continue
         val = str(cfg[key])
         if "media=cdrom" in val or val.startswith("none"):
@@ -228,7 +291,7 @@ def plan_switch(cfg: dict, cpus: int) -> tuple[dict, list[str], str | None]:
         renames[key] = f"scsi{n}"
     queues = min(max(1, cpus), 8)
     for key in sorted(cfg):
-        if not re.fullmatch(r"net\d+", key):
+        if not nics or not re.fullmatch(r"net\d+", key):
             continue
         parts = str(cfg[key]).split(",")
         model, _, mac = parts[0].partition("=")
@@ -251,60 +314,15 @@ def plan_switch(cfg: dict, cpus: int) -> tuple[dict, list[str], str | None]:
 
 
 def switch_to_virtio(dst, vmid: int, ev: Events, boot_timeout: int = 300, tweaks: bool = True,
-                     remove_vmware_tools: bool = False) -> str:
-    ev.stage("Checking the guest agent and VirtIO drivers inside Windows")
+                     remove_vmware_tools: bool = False, keep_ip: bool = True) -> str:
+    """History page: the switch for a VM Ferry migrated. Same engine as the Optimize page."""
+    from .fixer import FixOptions, apply_fixes
+
     if dst.status(vmid) != "running" or not dst.agent_ping(vmid):
         raise RuntimeError("The VM must be running with the QEMU guest agent responding. Start it, run "
                            "virtio-win-guest-tools.exe from the CD drive inside Windows, then try again.")
-    ok, detail = drivers_installed(dst, vmid)
-    if not ok:
-        raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
-    ev.log(detail, "ok")
-
-    tweaked = []
-    if tweaks or remove_vmware_tools:
-        ev.stage("Applying Windows settings through the guest agent")
-        tweaked = windows_tweaks(dst, vmid, ev, remove_vmware_tools, power=tweaks)
-
-    before = dst.config(vmid)
-    cpus = int(before.get("cores", 1)) * int(before.get("sockets", 1))
-    changes, delete, _ = plan_switch(before, cpus)
-
-    ev.stage("Shutting Windows down cleanly")
-    dst.shutdown(vmid, timeout=300)
-
-    ev.stage("Switching disks to VirtIO SCSI and network to VirtIO")
-    dst.set_config(vmid, delete=",".join(delete), **changes)
-    # the temporary disk became unusedN: remove its volume
-    after = dst.config(vmid)
-    tmp_unused = [k for k, v in after.items() if k.startswith("unused") and v == str(before.get(TEMP_SLOT, "")).split(",")[0]]
-    if tmp_unused:
-        dst.set_config(vmid, delete=",".join(tmp_unused))
-    for k, v in changes.items():
-        if k.startswith(("scsi", "net")):
-            ev.log(f"{k}: {v}")
-
-    ev.stage(f"Booting on VirtIO, waiting up to {boot_timeout}s for Windows")
-    dst.start(vmid)
-    deadline = time.time() + boot_timeout
-    while time.time() < deadline:
-        if dst.agent_ping(vmid):
-            desc = after.get("description", "")
-            dst.set_config(vmid, description=re.sub(rf"\n?{MARKER}=\S*", "", desc).strip() + "\nSwitched to VirtIO by Ferry")
-            extra = f" ({', '.join(tweaked)})" if tweaked else ""
-            return f"Windows booted on VirtIO SCSI and VirtIO network{extra}"
-        time.sleep(10)
-
-    ev.stage("Windows did not come back: restoring the previous configuration")
-    try:
-        dst.stop(vmid)
-        time.sleep(5)
-        restore = {k: v for k, v in before.items()
-                   if re.fullmatch(r"(sata|ide|scsi|net)\d+|scsihw|boot", k) and k != TEMP_SLOT}
-        added = [k for k in changes if k not in before and re.fullmatch(r"scsi\d+", k)]
-        dst.set_config(vmid, delete=",".join(added) if added else None, **restore)
-        dst.start(vmid)
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"VirtIO boot failed and restoring also failed: {e}. Check VM {vmid} in Proxmox.") from e
-    raise RuntimeError("Windows did not boot on VirtIO within the time limit; the previous SATA/e1000e "
-                       "configuration was restored and the VM restarted.")
+    rep = apply_fixes(dst, vmid, FixOptions(fixes={"disks", "nics", "tempdisk"}, tweaks=tweaks,
+                                            remove_vmware_tools=remove_vmware_tools, keep_ip=keep_ip,
+                                            boot_timeout=boot_timeout), ev)
+    done = rep.get("tweaks") or []
+    return "Windows booted on VirtIO SCSI and VirtIO network" + (f" ({', '.join(done)})" if done else "")

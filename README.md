@@ -26,7 +26,7 @@ Ferry is a desktop app for Linux and Windows. It has four pages:
   3. **Checks:** Ferry runs every pre-flight check without changing anything. You can't start until they all pass.
   4. **Migrate:** a live progress bar with speed and time left, an activity log, and a Cancel button that cleans up after itself.
 - **History:** every migration with its checks and per-disk verification results.
-- **Optimize:** a read-only check of every VM already on your Proxmox cluster, whoever created it. Per VM it shows what slows it down (IDE or SATA disks, emulated network cards, CPU type `kvm64` or `host`, sockets without NUMA, more vCPUs than the host has threads, guest agent off, virtual IOMMU, host cache) and what to change, plus the vCPU load of every node. **Export to Excel** saves it as a three-sheet report (VMs, every finding, host load). Ferry changes nothing on this page yet; making the changes from it is planned for the next version.
+- **Optimize:** a read-only check of every VM already on your Proxmox cluster, whoever created it. Per VM it shows what slows it down (IDE or SATA disks, emulated network cards, CPU type `kvm64` or `host`, sockets without NUMA, more vCPUs than the host has threads, guest agent off, virtual IOMMU, host cache) and what to change, plus the vCPU load of every node. **Export to Excel** saves it as a three-sheet report (VMs, every finding, host load). **Fix this VM…** opens a dialog with the recommended changes as checkboxes, shows every setting Ferry will send to Proxmox, and only runs after you confirm (see below).
 
 Several VMs can be migrated as a **batch** (select them with Ctrl or Shift), started now or at a set time. **Export list** on the Choose VM step saves an inventory with readiness and estimated copy time.
 
@@ -123,7 +123,14 @@ A migrated Windows VM has no VirtIO drivers yet, so switching it straight to Vir
 - disks stay on SATA and the network on e1000e, so Windows boots without new drivers
 - for Windows 10/11 and Server 2016+: the virtio-win ISO (downloaded once to the node's ISO storage if missing) and a 1 GiB temporary VirtIO SCSI disk are attached
 
-**2. After migration: Switch to VirtIO** (History page)
+**Fixing VMs that are already on Proxmox** (Optimize page, any VM, whoever created it)
+1. If the VM needs VirtIO drivers, **Attach the drivers…** puts the virtio-win CD and a 1 GiB temporary disk in the VM and turns the guest agent on. The ISO is taken from any ISO storage that has one; otherwise Ferry downloads it on your computer and uploads it, so the node needs no internet; the node downloading it is the last resort. The ISO's SHA-256 is recorded on first use and Ferry refuses it if it ever changes (virtio-win publishes no checksum for the ISO).
+2. Inside Windows, run `virtio-win-guest-tools.exe` from the CD; it installs the drivers and the QEMU guest agent.
+3. **Apply…**: Ferry checks the drivers through the agent (or takes your word for it if the agent can't answer yet), saves each network card's static IP settings, applies the Windows settings you ticked, shuts down cleanly, optionally backs up (vzdump, stop mode, to PBS or another backup storage), then changes the configuration in two steps: the new VirtIO SCSI disk entries are attached first and the old IDE/SATA entries removed second, so a disk is never left orphaned. It checks that every disk is attached exactly once and every MAC address kept, boots, and puts the static IP settings back on the new adapter found by its MAC (removing the old hidden adapter first where Windows allows). If Windows doesn't come back, the exact previous configuration is restored. Only Ferry's own temporary disk is ever deleted. Each run is logged as JSON in Ferry's data folder (`optimize/`).
+
+CPU type and socket changes are offered unticked: they can trigger Windows re-activation and affect per-socket licences. `x86-64-v3` is only offered when every node has AVX2.
+
+**2. After migration: Switch to VirtIO** (History page, uses the same engine)
 1. Boot the VM and run `virtio-win-guest-tools.exe` from the CD drive inside Windows.
 2. Click **Switch to VirtIO…**. Ferry confirms through the guest agent that `vioscsi` and `netkvm` are installed, shuts Windows down, moves the disks to VirtIO SCSI single (IO thread, discard, SSD) and the network to VirtIO with multiqueue (keeping the MAC), removes the temporary disk, ejects the ISO, and boots.
 3. If Windows doesn't come back within 5 minutes, the previous SATA/e1000e configuration is restored and the VM restarted.
@@ -147,9 +154,15 @@ Older Windows (2012 R2 and earlier, 2008, 2003, XP) gets the profile but stays o
 - Proxmox ↔ Hyper-V (`qemu-img` VHDX conversion, Gen1/Gen2 mapping, SMB/SCP transfer)
 - VMware ↔ Hyper-V
 - Optional VirtIO driver injection with `virt-v2v`
-- Optimize page: apply the fixes (VirtIO switch for any VM, also without a guest agent, keeping static IP settings across the network card swap, optional backup first, virtio-win ISO without internet on the node)
 - Proxmox as a source
 
 ## License
 
 Apache-2.0 © 2026 Quiet Byte. See `LICENSE` and `NOTICE`.
+
+## Disclaimer
+
+Ferry is free software from QuietByte, provided "as is" without warranty of any kind, as the Apache-2.0 licence
+says. QuietByte accepts no responsibility for data loss, downtime or any other damage caused by using Ferry. Before
+you migrate or change a VM, test on a clone first and keep a backup you have checked. Ferry shows this notice in every
+confirmation before it changes anything.

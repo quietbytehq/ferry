@@ -35,6 +35,8 @@ class OptimizePage(QWidget):
         self.endpoints: dict[str, cfg.Endpoint] = {}
         self.audits: list[VMAudit] = []
         self.load: dict = {}
+        self.nodes: dict = {}
+        self.current = None
 
         self.src = QComboBox()
         self.src.setMinimumWidth(240)
@@ -77,10 +79,14 @@ class OptimizePage(QWidget):
         self.fix_lbl = QLabel("")
         self.fix_lbl.setWordWrap(True)
         self.fix_lbl.setTextFormat(Qt.PlainText)
-        self.fix_note = QLabel("Ferry only reads settings here. Making these changes from this page comes in the next "
-                               "version; until then the list works as a checklist for the Proxmox web interface.")
+        self.fix_note = QLabel("Nothing changes until you click Fix and confirm. Ferry shows every setting it will "
+                               "change first.")
         self.fix_note.setObjectName("hint")
         self.fix_note.setWordWrap(True)
+        self.fix_btn = QPushButton("Fix this VM…")
+        self.fix_btn.setObjectName("primary")
+        set_icon(self.fix_btn, "zap")
+        self.fix_btn.clicked.connect(self._fix)
 
         detail = QWidget()
         dl = QVBoxLayout(detail)
@@ -96,6 +102,7 @@ class OptimizePage(QWidget):
         side.addWidget(self.fix_lbl)
         side.addStretch()
         side.addWidget(self.fix_note)
+        side.addWidget(self.fix_btn, 0, Qt.AlignRight)
         row.addLayout(side, 2)
         dl.addLayout(row, 1)
         self.detail = detail
@@ -169,7 +176,7 @@ class OptimizePage(QWidget):
         self.banner.show_msg("fail", f"Could not read the cluster. {e}")
 
     def _show(self, res):
-        self.audits, self.load, _nodes = res
+        self.audits, self.load, self.nodes = res
         self.refresh.setEnabled(True)
         self.export_btn.setEnabled(bool(self.audits))
         t = self.vm_table
@@ -211,6 +218,11 @@ class OptimizePage(QWidget):
             self.detail.hide()
             return
         a = self.audits[self.vm_table.item(rows[0].row(), 0).data(Qt.UserRole)]
+        self.current = a
+        from ..fixer import network_to_retry
+
+        net = network_to_retry(a.vmid)          # saved settings in a local log; the dialog checks Windows itself
+        self.fix_btn.setEnabled(bool(a.fixes or net))
         self.detail.show()
         self.detail_title.setText(f"{a.name}  ·  VM {a.vmid} on {a.node}  ·  {a.os}  ·  {a.verdict}")
         order = {BAD: 0, WARN: 1, INFO: 2, OK: 3}
@@ -233,6 +245,28 @@ class OptimizePage(QWidget):
                                            for x in a.fixes))
         else:
             self.fix_lbl.setText("Nothing to change.")
+        if net:
+            from ..netkeep import describe
+
+            self.fix_lbl.setText(self.fix_lbl.text() + "\n\nFerry saved this VM's network settings earlier ("
+                                 + describe(net) + "). Fix this VM… checks that Windows still has them and can put "
+                                 "them back.")
+
+    def _fix(self):
+        a = getattr(self, "current", None)
+        from ..fixer import network_to_retry
+
+        if not a or not (a.fixes or network_to_retry(a.vmid)):
+            return
+        from .fixdialog import FixDialog
+
+        all_avx2 = bool(self.nodes) and all("avx2" in str(n.get("flags", "")).split() for n in self.nodes.values())
+        d = FixDialog(self, self.endpoints[self._ran_for], a, all_avx2)
+        changed = []
+        d.changed.connect(lambda: changed.append(1))
+        d.exec()
+        if changed:
+            self._run()
 
     def _export(self):
         if not self.audits:

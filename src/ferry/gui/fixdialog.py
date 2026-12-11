@@ -1,0 +1,460 @@
+"""The Optimize page's 'Fix this VM' dialog: choose changes, see exactly what Proxmox will be told, then run."""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QScrollArea, QVBoxLayout, QWidget,
+)
+
+from ..audit import FIXES, VMAudit
+from ..connectors import connect
+from ..fixer import DRIVER_FIXES, FixOptions, apply_fixes, inspect, prepare, preview, restart_vm, retry_network
+from ..legal import DISCLAIMER, SHORT
+from . import workers
+from .widgets import Banner, set_icon, subhead
+
+
+def _conn(ep, node):
+    c = connect(ep)
+    c.set_node(node)
+    return c
+
+
+def job_inspect(ep, node, vmid):
+    with _conn(ep, node) as c:
+        return inspect(c, vmid)
+
+
+def job_prepare(ep, node, vmid, restart, events=None):
+    with _conn(ep, node) as c:
+        return prepare(c, vmid, restart, events)
+
+
+def job_restart(ep, node, vmid, events=None):
+    with _conn(ep, node) as c:
+        return restart_vm(c, vmid, events)
+
+
+def job_retry_net(ep, node, vmid, events=None):
+    with _conn(ep, node) as c:
+        return retry_network(c, vmid, events)
+
+
+GUIDE_DRIVERS = """<b>What to do, step by step</b>
+<ol style="margin-left:-20px">
+<li><b>Testing on a clone?</b> First, in Proxmox: the clone → Hardware → Network Device → Edit → tick
+<i>Advanced</i> → tick <i>Disconnect</i>, so it can't clash with the original server's IP address.</li>
+<li>Click <b>Attach the drivers…</b> below. Ferry adds the virtio-win CD and a small temporary disk, switches the
+guest agent on and (if ticked) restarts the VM.</li>
+<li>Open the VM's screen: Proxmox → the VM → <b>Console</b>, and log in to Windows.</li>
+<li>In Windows open <b>File Explorer → This PC → CD Drive (virtio-win)</b> and double-click
+<b>virtio-win-guest-tools.exe</b>. Accept the licence and keep the default choices until it says it finished.</li>
+<li>Come back here and click <b>Check again</b>. When the line at the top says <i>guest agent answers · VirtIO drivers
+installed</i>, click <b>Apply…</b>.</li>
+</ol>"""
+
+GUIDE_AFTER = ("Check in Windows (Proxmox → the VM → Console): <b>ipconfig /all</b> should show the same IP address on a "
+               "<i>Red Hat VirtIO Ethernet Adapter</i>, and Device Manager → Storage controllers should list <i>Red Hat "
+               "VirtIO SCSI</i>. If something is wrong, the log above has the settings from before; a backup taken "
+               "first can be restored in Proxmox → the VM → Backup.")
+
+
+def job_fix(ep, node, vmid, opt, events=None):
+    with _conn(ep, node) as c:
+        return apply_fixes(c, vmid, opt, events)
+
+
+class FixDialog(QDialog):
+    changed = Signal()                     # the VM was changed: the page audits again
+
+    def __init__(self, parent, ep, a: VMAudit, all_avx2: bool):
+        super().__init__(parent)
+        self.ep, self.a, self.info, self.busy = ep, a, None, False
+        self._backup_set = False
+        self.setWindowTitle(f"Fix {a.name}")
+        self.setMinimumSize(720, 640)
+
+        title = QLabel(f"{a.name}  ·  VM {a.vmid} on {a.node}")
+        title.setObjectName("sectiontitle")
+        title.setTextFormat(Qt.PlainText)
+        self.state = QLabel("Reading the VM…")
+        self.state.setObjectName("hint")
+        self.state.setWordWrap(True)
+        self.banner = Banner()
+        self.net_btn = set_icon(QPushButton("Put the network settings back…"), "zap")
+        self.net_btn.clicked.connect(self._retry_net)
+        self.net_btn.hide()
+        self.recheck_btn = QPushButton("Check again")
+        self.recheck_btn.setToolTip("Read the VM again: agent, drivers and pending changes")
+        self.recheck_btn.clicked.connect(self._reinspect)
+        srow = QHBoxLayout()
+        srow.addWidget(self.state, 1)
+        srow.addWidget(self.net_btn)
+        srow.addWidget(self.recheck_btn)
+
+        # ---- changes
+        self.boxes: dict[str, QCheckBox] = {}
+        changes = QVBoxLayout()
+        changes.setSpacing(6)
+        for fx in a.fixes:
+            label, default = FIXES[fx]
+            cb = QCheckBox(label)
+            cb.setChecked(default)
+            cb.toggled.connect(self._refresh)
+            self.boxes[fx] = cb
+            if fx == "cpu":
+                row = QHBoxLayout()
+                row.addWidget(cb)
+                self.cpu_type = QComboBox()
+                self.cpu_type.addItem("x86-64-v2-AES (live-migrates to every node)", "x86-64-v2-AES")
+                self.cpu_type.addItem("x86-64-v3 (needs AVX2 on every node)", "x86-64-v3")
+                self.cpu_type.addItem("host (fastest, no live migration between different CPUs)", "host")
+                if not all_avx2:
+                    self.cpu_type.model().item(1).setEnabled(False)
+                    self.cpu_type.setItemData(1, "Not every node has AVX2: the VM would not start there", Qt.ToolTipRole)
+                self.cpu_type.currentIndexChanged.connect(self._refresh)
+                row.addWidget(self.cpu_type, 1)
+                changes.addLayout(row)
+            else:
+                changes.addWidget(cb)
+        if "sockets" in self.boxes and "numa" in self.boxes:   # one or the other
+            self.boxes["sockets"].toggled.connect(lambda on: on and self.boxes["numa"].setChecked(False))
+            self.boxes["numa"].toggled.connect(lambda on: on and self.boxes["sockets"].setChecked(False))
+        if a.os == "Windows" and ({"cpu", "sockets"} & set(a.fixes)):
+            warn = QLabel("CPU type and socket changes can make Windows ask for re-activation, and affect software "
+                          "licensed per socket or core.")
+            warn.setObjectName("hint")
+            warn.setWordWrap(True)
+            changes.addWidget(warn)
+
+        # ---- options
+        self.backup = QCheckBox("Back up the VM first to")
+        self.backup_to = QComboBox()
+        self.backup_to.setEnabled(False)
+        self.backup.toggled.connect(self.backup_to.setEnabled)
+        self.backup.toggled.connect(self._refresh)
+        brow = QHBoxLayout()
+        brow.addWidget(self.backup)
+        brow.addWidget(self.backup_to, 1)
+        self.keep_ip = QCheckBox("Keep static IP settings across the network card change")
+        self.keep_ip.setChecked(True)
+        self.tweaks = QCheckBox("Windows: High performance power plan, hibernation and fast startup off")
+        self.tweaks.setChecked(True)
+        self.vmtools = QCheckBox("Windows: uninstall VMware Tools")
+        self.vbs = QCheckBox("Windows: turn off Memory Integrity / VBS (faster, but less protection)")
+        self.vbs.setToolTip("Virtualization-based security protects the Windows kernel. Turning it off removes that "
+                            "protection; do it only if your security policy allows it.")
+        win = a.os == "Windows"
+        for w in (self.tweaks, self.vmtools, self.vbs):
+            w.setVisible(win)
+        opts = QVBoxLayout()
+        opts.setSpacing(6)
+        opts.addLayout(brow)
+        for w in (self.keep_ip, self.tweaks, self.vmtools, self.vbs):
+            opts.addWidget(w)
+
+        # ---- drivers step
+        self.drv_box = QWidget()
+        dl = QVBoxLayout(self.drv_box)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(6)
+        self.drv_text = QLabel()
+        self.drv_text.setWordWrap(True)
+        self.guide = QLabel(GUIDE_DRIVERS)
+        self.guide.setTextFormat(Qt.RichText)
+        self.guide.setWordWrap(True)
+        self.guide.setObjectName("hint")
+        self.restart = QCheckBox("Restart the VM now so the CD drive and the guest agent setting take effect")
+        self.restart.setChecked(True)
+        self.prep_btn = set_icon(QPushButton("Attach the drivers…"), "zap")
+        self.prep_btn.clicked.connect(self._prepare)
+        self.ran_tools = QCheckBox("I ran virtio-win-guest-tools.exe in this VM")
+        self.ran_tools.toggled.connect(self._refresh)
+        prow = QHBoxLayout()
+        prow.addWidget(self.prep_btn)
+        prow.addStretch()
+        dl.addWidget(subhead("Step 1: VirtIO drivers"))
+        dl.addWidget(self.drv_text)
+        dl.addWidget(self.guide)
+        dl.addWidget(self.restart)
+        dl.addLayout(prow)
+        dl.addWidget(self.ran_tools)
+
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setObjectName("log")
+        self.preview.setMinimumHeight(120)
+        self.preview.setLineWrapMode(QPlainTextEdit.NoWrap)
+
+        form = QWidget()
+        fl = QVBoxLayout(form)
+        fl.setContentsMargins(0, 0, 8, 0)
+        fl.setSpacing(10)
+        if a.fixes:
+            fl.addWidget(subhead("Changes"))
+        fl.addLayout(changes)
+        fl.addWidget(subhead("Before and around the change"))
+        fl.addLayout(opts)
+        fl.addWidget(self.drv_box)
+        fl.addWidget(subhead("What Ferry will tell Proxmox"))
+        fl.addWidget(self.preview)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(form)
+        self.form_scroll = scroll
+
+        # ---- run view
+        self.stage = QLabel("")
+        self.stage.setObjectName("sectiontitle")
+        self.stage.setTextFormat(Qt.PlainText)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setObjectName("log")
+        self.run_view = QWidget()
+        rl = QVBoxLayout(self.run_view)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.stage)
+        rl.addWidget(self.bar)
+        rl.addWidget(self.log, 1)
+        self.after = QLabel(GUIDE_AFTER)
+        self.after.setTextFormat(Qt.RichText)
+        self.after.setWordWrap(True)
+        self.after.setObjectName("hint")
+        self.after.hide()
+        rl.addWidget(self.after)
+        self.run_view.hide()
+
+        self.apply_btn = QPushButton("Apply…")
+        self.apply_btn.setObjectName("primary")
+        set_icon(self.apply_btn, "play")
+        self.apply_btn.clicked.connect(self._apply)
+        self.apply_btn.setEnabled(False)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.clicked.connect(self.reject)
+        self.back_btn = QPushButton("Back to the VM")
+        self.back_btn.setToolTip("Read the VM again and continue with the next step")
+        self.back_btn.clicked.connect(self._back)
+        self.back_btn.hide()
+        notice = QLabel(SHORT)
+        notice.setObjectName("hint")
+        notice.setWordWrap(True)
+        notice.setToolTip(DISCLAIMER)
+        bottom = QHBoxLayout()
+        bottom.addWidget(notice, 1)
+        bottom.addWidget(self.back_btn)
+        bottom.addWidget(self.close_btn)
+        bottom.addWidget(self.apply_btn)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 16)
+        lay.setSpacing(10)
+        lay.addWidget(title)
+        lay.addLayout(srow)
+        lay.addWidget(self.banner)
+        lay.addWidget(scroll, 1)
+        lay.addWidget(self.run_view, 1)
+        lay.addLayout(bottom)
+        self.drv_box.hide()
+        workers.start(job_inspect, ep, a.node, a.vmid, on_done=self._inspected, on_error=self._inspect_err)
+
+    # ---------------------------------------------------------------- state
+    def reject(self):
+        if self.busy:
+            QMessageBox.information(self, "Still working", "Ferry is changing the VM. Wait until it has finished.")
+            return
+        super().reject()
+
+    def _inspect_err(self, e):
+        self.state.setText("")
+        self.banner.show_msg("fail", f"Could not read the VM. {e}")
+
+    def _inspected(self, info):
+        self.info = info
+        bits = [info["status"]]
+        bits.append("guest agent answers" if info["agent"] else "guest agent doesn't answer")
+        if info["drivers"] is not None:
+            bits.append("VirtIO drivers installed" if info["drivers"] else "VirtIO drivers not installed yet")
+        if info["prepared"]:
+            bits.append("virtio-win CD attached by Ferry")
+        if info.get("pending"):
+            bits.append("waiting for a restart: " + ", ".join(info["pending"]))
+        self.state.setText("  ·  ".join(bits))
+        self.backup_to.clear()
+        for name, kind in info["backups"]:
+            self.backup_to.addItem(f"{name}  ({kind})", name)
+        self.backup.setEnabled(self.backup_to.count() > 0)
+        if self.backup_to.count() and not self._backup_set:   # a backup first is the default, once per dialog
+            self.backup.setChecked(True)
+            self._backup_set = True
+        if not self.backup_to.count():
+            self.backup.setChecked(False)
+        self.net_btn.setVisible(bool(info.get("network_retry")) and info["agent"])
+        if info.get("network_retry"):
+            from ..netkeep import describe
+            self.banner.show_msg("warn", "The last run couldn't put the network settings back: "
+                                 + describe(info["network_retry"])
+                                 + (". Click 'Put the network settings back…' to try again." if info["agent"] else
+                                    ". Start the VM and click 'Check again', then try again."))
+        self.recheck_btn.setEnabled(True)
+        self._refresh()
+
+    def _opts(self) -> FixOptions:
+        return FixOptions(
+            fixes={fx for fx, cb in self.boxes.items() if cb.isChecked()},
+            cpu_type=self.cpu_type.currentData() if "cpu" in self.boxes else "x86-64-v2-AES",
+            backup_storage=self.backup_to.currentData() if self.backup.isChecked() else None,
+            keep_ip=self.keep_ip.isChecked(), tweaks=self.tweaks.isChecked() and self.a.os == "Windows",
+            remove_vmware_tools=self.vmtools.isChecked(), vbs_off=self.vbs.isChecked(),
+            drivers_confirmed=self.ran_tools.isChecked())
+
+    def _refresh(self, *_):
+        if not self.info:
+            return
+        o = self._opts()
+        need = bool(o.fixes & DRIVER_FIXES)
+        drivers_ok = self.info["drivers"] is True
+        self.drv_box.setVisible(need and not drivers_ok)
+        self.keep_ip.setVisible("nics" in o.fixes)
+        if need and not drivers_ok:
+            agent = self.info["agent"]
+            self.drv_text.setText(
+                ("The guest agent answers but the VirtIO drivers aren't installed yet. " if agent else
+                 "Ferry can't see inside this VM yet (no guest agent). ")
+                + "Windows needs the VirtIO drivers before the disks and network can switch. Ferry puts the virtio-win CD and "
+                "a small temporary disk in the VM and turns the guest agent on. Then, inside Windows, run virtio-win-guest-tools.exe from the CD; it installs "
+                "the drivers and the guest agent." + (" Afterwards tick the box below, or restart the VM so Ferry can "
+                                                      "check the drivers itself." if not agent else ""))
+            waiting = self.info["prepared"] and self.info["status"] == "running" and bool(self.info.get("pending"))
+            if waiting:
+                self.drv_text.setText(
+                    "The virtio-win CD is attached but the VM hasn't been fully restarted yet, so Windows can't see it "
+                    "(still waiting: " + ", ".join(self.info["pending"]) + "). Click 'Restart the VM…', then run "
+                    "virtio-win-guest-tools.exe from the CD inside Windows.")
+            self.prep_btn.setText("Restart the VM…" if waiting else "Attach the drivers…")
+            self.prep_btn.setVisible(waiting or not self.info["prepared"])
+            self.restart.setVisible(not self.info["prepared"] and self.info["status"] == "running")
+            self.ran_tools.setVisible(not agent)
+            self.guide.setVisible(not waiting)
+        lines = preview(self.info["cfg"], o)
+        steps = []
+        if o.backup_storage:
+            steps.append(f"Back up to {o.backup_storage} after the shutdown (stop mode)")
+        running = self.info["status"] == "running"
+        if lines and running:
+            steps.insert(0, "Shut the VM down cleanly")
+        if lines and (running or need):
+            steps.append("Start the VM and wait for it" + ("; restore everything if Windows doesn't come back" if need else ""))
+        if "nics" in o.fixes and o.keep_ip:
+            steps.append("Put the static IP settings back on the new network card")
+        self.preview.setPlainText(("\n".join(lines) if lines else "Nothing to change.")
+                                  + ("\n\nOrder: " + " → ".join(steps) if lines and steps else ""))
+        can = bool(lines) and (not need or drivers_ok or (not self.info["agent"] and self.ran_tools.isChecked()))
+        self.apply_btn.setEnabled(can and not self.busy)
+
+    # ---------------------------------------------------------------- actions
+    def _confirm(self, what: str) -> bool:
+        return QMessageBox.question(self, "Change this VM?", f"{what}\n\nVM: {self.a.name} (ID {self.a.vmid})\n"
+                                                            f"Node: {self.a.node}\n\n{DISCLAIMER}") == QMessageBox.Yes
+
+    def _run_view(self):
+        self.busy = True
+        self.form_scroll.hide()
+        self.run_view.show()
+        self.apply_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
+        self.back_btn.hide()
+        self.after.hide()
+        self.recheck_btn.setEnabled(False)
+        self.net_btn.setEnabled(False)
+        self.banner.hide()
+        self.bar.setRange(0, 0)
+        self.log.clear()
+
+    def _wire(self, t):
+        t.signals.stage.connect(lambda s: (self.stage.setText(s), self._line("•", s)))
+        t.signals.log.connect(lambda m, lvl: self._line({"ok": "✔", "warn": "!", "error": "✘"}.get(lvl, "•"), m))
+
+    def _line(self, mark, text):
+        self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {mark} {text}")
+
+    def _finish(self, ok: bool, msg: str):
+        self.busy = False
+        self.bar.setRange(0, 1)
+        self.bar.setValue(1)
+        self.close_btn.setEnabled(True)
+        self.stage.setText("Done" if ok else "Stopped")
+        self.banner.show_msg("ok" if ok else "fail", msg)
+        self.back_btn.show()
+        self.changed.emit()
+
+    def _reinspect(self):
+        self.recheck_btn.setEnabled(False)
+        self.state.setText("Reading the VM…")
+        workers.start(job_inspect, self.ep, self.a.node, self.a.vmid, on_done=self._inspected,
+                      on_error=self._inspect_err)
+
+    def _back(self):
+        """From the run view back to the form, with fresh facts: the next step without closing the dialog."""
+        self.run_view.hide()
+        self.back_btn.hide()
+        self.banner.hide()
+        self.form_scroll.show()
+        self.net_btn.setEnabled(True)
+        self._reinspect()
+
+    def _retry_net(self):
+        if not self._confirm("Put the saved static IP settings back on the VM's network card, through the guest agent?"):
+            return
+        self._run_view()
+        t = workers.start(job_retry_net, self.ep, self.a.node, self.a.vmid, with_events=True,
+                          on_done=lambda m: (self._finish(True, m), self.after.show()),
+                          on_error=lambda e: self._finish(False, e))
+        self._wire(t)
+
+    def _prepare(self):
+        if self.info["prepared"]:
+            if not self._confirm("Shut the VM down and start it again, so the CD drive and the guest agent setting "
+                                 "take effect?"):
+                return
+            self._run_view()
+            t = workers.start(job_restart, self.ep, self.a.node, self.a.vmid, with_events=True,
+                              on_done=lambda m: self._finish(True, m), on_error=lambda e: self._finish(False, e))
+            self._wire(t)
+            return
+        restart = self.restart.isChecked() and self.info["status"] == "running"
+        if not self._confirm("Attach the virtio-win CD and a 1 GiB temporary disk, and turn the guest agent on?"
+                             + ("\nThe VM is shut down and started again." if restart else
+                                "\nThe changes take effect at the VM's next full power-off and start.")):
+            return
+        self._run_view()
+        t = workers.start(job_prepare, self.ep, self.a.node, self.a.vmid, restart, with_events=True,
+                          on_done=lambda m: self._finish(True, m), on_error=lambda e: self._finish(False, e))
+        self._wire(t)
+
+    def _apply(self):
+        o = self._opts()
+        lines = preview(self.info["cfg"], o)
+        running = self.info["status"] == "running"
+        if not self._confirm(("The VM is shut down, changed and started again.\n" if running else "") +
+                             f"{len(lines)} configuration change(s)" +
+                             (f", backup to {o.backup_storage} first" if o.backup_storage else "") + "."):
+            return
+        self._run_view()
+
+        def done(rep):
+            msg = {"success": "Changes applied.", "nothing to change": "Nothing needed changing."}.get(rep["result"],
+                                                                                                    rep["result"])
+            if rep.get("backup"):
+                msg += f" Restore point: {rep['backup']}."
+            self._finish(True, msg + f" Log: {rep.get('log', '')}")
+            self.after.show()
+
+        t = workers.start(job_fix, self.ep, self.a.node, self.a.vmid, o, with_events=True,
+                          on_done=done, on_error=lambda e: self._finish(False, e))
+        self._wire(t)

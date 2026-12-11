@@ -142,3 +142,339 @@ def test_prefs_roundtrip(tmp_path, monkeypatch):
     assert prefs.get("disk_format", "d") == "d"                    # a broken file never breaks the app
     prefs.put("disk_format", None)
     assert prefs.get("disk_format", "d") is None
+
+
+# ====================================================================== 0.11.1: the fix engine
+import copy  # noqa: E402
+
+from ferry import fixer, netkeep  # noqa: E402
+from ferry.events import Events  # noqa: E402
+
+WIN_CFG = {
+    "name": "clone", "ostype": "win10", "sockets": 2, "cores": 2, "memory": 4096, "cpu": "kvm64",
+    "scsihw": "virtio-scsi-single", "boot": "order=sata0;ide2;net0",
+    "sata0": "NAS2:134/vm-134-disk-0.qcow2,size=60G", "sata1": "NAS2:134/vm-134-disk-1.qcow2,cache=writeback,size=20G",
+    "ide2": "NAS2-ISO:iso/virtio-win.iso,media=cdrom", "scsi30": "NAS2:134/vm-134-disk-2.qcow2,iothread=1,size=1G",
+    "net0": "e1000e=BC:24:11:AA:BB:CC,bridge=vmbr0", "description": "x\nferry-virtio-temp=scsi30;cd=ide2",
+    "agent": "enabled=1",
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch):
+    monkeypatch.setattr(fixer.time, "sleep", lambda s: None)
+
+
+class FakePVE:
+    """Just enough Proxmox: sets first, then deletes; a detached disk that nothing else uses becomes unusedN;
+    deleting an unused entry frees the volume unless it is still attached (Proxmox's own guard)."""
+
+    def __init__(self, cfg, status="running", agent=True, drivers=True, boots=True, refuse=None, net_out=None):
+        self.cfg, self.state, self.agent, self.drivers, self.boots = copy.deepcopy(cfg), status, agent, drivers, boots
+        self.refuse, self.freed, self.calls, self.node = refuse, [], [], "pve3"
+        self.net_out = net_out
+        self.ran = []
+
+    def config(self, vmid):
+        return copy.deepcopy(self.cfg)
+
+    def status(self, vmid):
+        return self.state
+
+    def agent_ping(self, vmid):
+        return self.state == "running" and self.agent and self.boots
+
+    def _vols(self, skip=None):
+        return {str(v).split(",")[0] for k, v in self.cfg.items() if k != skip and k[:4] in ("ide", "sata", "scsi", "virt")
+                and "media=cdrom" not in str(v)}
+
+    def set_config(self, vmid, delete=None, **kw):
+        self.calls.append((dict(kw), delete))
+        if self.refuse and self.refuse(kw, delete):
+            raise RuntimeError("refused")
+        for k, v in kw.items():
+            self.cfg[k] = v
+        for k in (delete or "").split(","):
+            if not k:
+                continue
+            val = str(self.cfg.pop(k, ""))
+            vol = val.split(",")[0]
+            if k.startswith("unused"):
+                if vol not in self._vols():
+                    self.freed.append(vol)
+            elif "media=cdrom" not in val and vol and vol not in self._vols():
+                n = 0
+                while f"unused{n}" in self.cfg:
+                    n += 1
+                self.cfg[f"unused{n}"] = vol
+
+    def shutdown(self, vmid, timeout=300):
+        self.state = "stopped"
+
+    def start(self, vmid):
+        self.state = "running"
+
+    def stop(self, vmid):
+        self.state = "stopped"
+
+    def backup(self, vmid, storage, ev=None):
+        assert self.state == "stopped"
+        return f"{storage}:backup/vm/{vmid}/2026-12-11T10:00:00Z"
+
+    def agent_exec(self, vmid, command, timeout=120, with_code=False):
+        self.ran.append(command)
+        script = command[-1]
+        if command[0] == "pnputil.exe":
+            out = "vioscsi.inf netkvm.inf" if self.drivers else "other.inf"
+        else:
+            import base64
+            text = base64.b64decode(script).decode("utf-16-le")
+            if "FERRYNET=" in text:
+                out = self.net_out or 'FERRYNET=[{"mac":"BC-24-11-AA-BB-CC","alias":"Ethernet","dhcp":"Disabled",' \
+                                      '"addresses":[{"ip":"172.16.0.90","prefix":24,"family":"IPv4"}],' \
+                                      '"gateways":["172.16.0.1"],"dns4":["172.16.0.10"],"dns6":[],"category":"Private"}]'
+            elif "ConvertFrom-Json" in text:
+                out = "GHOST_REMOVED Intel(R) 82574L\nOK BC-24-11-AA-BB-CC 172.16.0.90/24"
+            else:
+                out = "ok"
+        return (0, out) if with_code else out
+
+
+def opts(**kw):
+    kw.setdefault("tweaks", False)
+    return fixer.FixOptions(**kw)
+
+
+def test_switch_attaches_before_detaching_and_keeps_every_disk(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG)
+    rep = fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics", "tempdisk"}), Events())
+    c = pve.cfg
+    assert rep["result"] == "success"
+    assert c["scsi0"].startswith("NAS2:134/vm-134-disk-0.qcow2") and "iothread=1" in c["scsi0"]
+    assert c["scsi1"].startswith("NAS2:134/vm-134-disk-1.qcow2") and "cache=writeback" in c["scsi1"]
+    assert "sata0" not in c and "sata1" not in c and not any(k.startswith("unused") for k in c)
+    assert c["net0"].startswith("virtio=BC:24:11:AA:BB:CC") and "queues=4" in c["net0"]
+    assert c["boot"] == "order=scsi0;ide2;net0" and c["ide2"] == "none,media=cdrom"
+    assert pve.freed == ["NAS2:134/vm-134-disk-2.qcow2"]          # only Ferry's temporary disk is ever deleted
+    first_set, first_del = pve.calls[0]
+    assert first_del is None and "scsi0" in first_set                # attach first …
+    assert pve.calls[1][0] == {} and "sata0" in pve.calls[1][1]      # … detach second
+    assert "ferry-virtio-temp" not in c["description"] and pve.state == "running"
+    assert rep["network"][0]["addresses"][0]["ip"] == "172.16.0.90"
+    assert any("ConvertFrom-Json" in __import__("base64").b64decode(r[-1]).decode("utf-16-le") for r in pve.ran[1:])
+
+
+def test_refused_change_leaves_the_vm_as_it_was(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG, refuse=lambda kw, d: "scsi0" in kw)
+    with pytest.raises(RuntimeError, match="refused"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}), Events())
+    for k in ("sata0", "sata1", "net0", "boot"):
+        assert pve.cfg[k] == WIN_CFG[k]
+    assert pve.freed == [] and pve.state == "running"
+
+
+def test_no_boot_means_exact_rollback(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    t = iter(range(0, 10_000, 10))
+    monkeypatch.setattr(fixer.time, "time", lambda: next(t))
+    pve = FakePVE(WIN_CFG)
+    orig_start = pve.start
+
+    def start_broken(vmid):
+        orig_start(vmid)
+        pve.boots = "scsi0" not in pve.cfg                       # Windows only boots on the old SATA layout
+    pve.start = start_broken
+    with pytest.raises(RuntimeError, match="didn't come back"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, boot_timeout=60), Events())
+    for k in ("sata0", "sata1", "net0", "boot", "scsihw"):
+        assert pve.cfg[k] == WIN_CFG[k], k
+    assert "scsi0" not in pve.cfg and not any(k.startswith("unused") for k in pve.cfg)
+    assert pve.freed == ["NAS2:134/vm-134-disk-2.qcow2"] and pve.state == "running"
+
+
+def test_missing_drivers_or_silent_agent_stops_before_any_change(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG, drivers=False)
+    with pytest.raises(RuntimeError, match="missing driver"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks"}), Events())
+    pve = FakePVE(WIN_CFG, agent=False)
+    with pytest.raises(RuntimeError, match="tick 'I ran it'"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks"}), Events())
+    assert pve.calls == [] and pve.state == "running"
+
+
+def test_no_agent_path_with_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    cfg = dict(WIN_CFG)
+    cfg.pop("agent", None)
+    pve = FakePVE(cfg, agent=False)
+    orig_start = pve.start
+
+    def start(vmid):
+        orig_start(vmid)
+        pve.agent = True                                          # the guest tools installed qemu-ga
+    pve.start = start
+    rep = fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, drivers_confirmed=True), Events())
+    assert rep["result"] == "success" and pve.cfg["agent"] == "enabled=1" and "network" not in rep
+
+
+def test_backup_runs_while_stopped_and_cpu_fixes(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG)
+    rep = fixer.apply_fixes(pve, 134, opts(fixes={"cpu", "sockets"}, backup_storage="ProxmoxBackupServer"), Events())
+    assert rep["backup"].startswith("ProxmoxBackupServer:backup/vm/134/")
+    assert (pve.cfg["cpu"], pve.cfg["sockets"], pve.cfg["cores"]) == ("x86-64-v2-AES", 1, 4)
+    assert pve.cfg["sata0"] == WIN_CFG["sata0"]                     # disks untouched
+    numa = fixer.plan(WIN_CFG, opts(fixes={"numa"}))[0]
+    assert numa == {"numa": 1}
+
+
+def test_preview_lines():
+    lines = fixer.preview(WIN_CFG, opts(fixes={"disks", "cpu"}))
+    assert any(ln.startswith("scsi0: (not set)  →  NAS2:134/vm-134-disk-0.qcow2") for ln in lines)
+    assert any(ln.startswith("sata0: remove") and "kept as above" in ln for ln in lines)
+    assert any(ln.startswith("cpu: kvm64  →  x86-64-v2-AES") for ln in lines)
+    assert any("temporary disk (deleted)" in ln for ln in lines)
+
+
+def test_verify_catches_orphans_and_lost_macs():
+    after = dict(WIN_CFG)
+    after.pop("sata1")
+    after["unused0"] = "NAS2:134/vm-134-disk-1.qcow2"
+    after["net0"] = "virtio,bridge=vmbr0"
+    p = fixer.verify(WIN_CFG, after)
+    assert any("attached 0 times" in x for x in p) and any("unused" in x for x in p) and any("MAC" in x for x in p)
+    assert fixer.verify(WIN_CFG, WIN_CFG) == []
+
+
+def test_netkeep_capture_and_reapply_script():
+    out = ('noise\nFERRYNET={"mac":"BC-24-11-AA-BB-CC","alias":"Ethernet","dhcp":"Disabled",'
+           '"addresses":{"ip":"10.0.0.5","prefix":24,"family":"IPv4"},"gateways":"10.0.0.1","dns4":["10.0.0.2"],'
+           '"dns6":null,"category":"DomainAuthenticated"}')
+    saved = netkeep.parse_capture(out)
+    assert saved[0]["addresses"] == [{"ip": "10.0.0.5", "prefix": 24, "family": "IPv4"}]
+    assert saved[0]["gateways"] == ["10.0.0.1"] and saved[0]["dns6"] == []
+    assert netkeep.static_adapters(saved) == saved
+    script = netkeep.reapply_script(saved)
+    assert "__DATA__" not in script and "ConvertFrom-Json" in script and "10.0.0.5" not in script   # data travels base64
+    import base64
+    blob = script.split("FromBase64String('")[1].split("'")[0]
+    assert json.loads(base64.b64decode(blob))[0]["mac"] == "BC-24-11-AA-BB-CC"
+    good, bad = netkeep.parse_reapply("GHOST_REMOVED x\nOK BC-24 10.0.0.5/24\nGHOST_KEPT y\nFAIL m boom")
+    assert len(good) == 2 and len(bad) == 2
+    assert "10.0.0.5/24, gateway 10.0.0.1, DNS 10.0.0.2" in netkeep.describe(saved)
+    cmd = netkeep.ps_command("Write-Output 'x y'")
+    assert cmd[-2] == "-EncodedCommand" and base64.b64decode(cmd[-1]).decode("utf-16-le") .endswith("\nWrite-Output 'x y'")
+    with pytest.raises(ValueError):
+        netkeep.parse_capture("nothing here")
+
+
+def test_prepare_on_any_vm(monkeypatch):
+    from ferry import winopt
+
+    cfg = {"name": "x", "ostype": "win11", "scsihw": "lsi", "ide0": "NAS2:1/vm-1-disk-0.qcow2,size=10G",
+           "ide2": "none,media=cdrom", "net0": "e1000=AA:BB:CC:DD:EE:FF,bridge=vmbr0"}
+    pve = FakePVE(cfg)
+    pve.find_iso_anywhere = lambda p: "NAS2-ISO:iso/virtio-win.iso"
+    monkeypatch.setattr(winopt, "check_iso", lambda dst, iso, ev: "x")
+    winopt.prepare_virtio(pve, 1, None, None, Events())
+    c = pve.cfg
+    assert c["ide2"] == "NAS2-ISO:iso/virtio-win.iso,media=cdrom" and c["scsi30"] == "NAS2:1,iothread=1"
+    assert c["scsihw"] == "virtio-scsi-single" and c["agent"] == "enabled=1"
+    assert "ferry-virtio-temp=scsi30;cd=ide2" in c["description"]
+    # boot disk already on the emulated SCSI controller: the controller is left alone and no temp disk is added
+    pve = FakePVE({"name": "y", "ostype": "win10", "scsihw": "lsi", "scsi0": "s:1/vm-1-disk-0.raw,size=1G", "agent": "1"})
+    pve.find_iso_anywhere = lambda p: "NAS2-ISO:iso/virtio-win.iso"
+    winopt.prepare_virtio(pve, 1, None, None, Events())
+    assert pve.cfg["scsihw"] == "lsi" and "scsi30" not in pve.cfg and pve.cfg["ide2"].startswith("NAS2-ISO")
+
+
+# ---- shutdown when the agent is switched on but not installed ---------------------------------------------------
+class _Node:
+    def __init__(self, agent, answers):
+        self.agent_cfg, self.answers, self.calls, self.state = agent, answers, [], "running"
+
+    def __call__(self, *a):
+        return self
+
+    def __getattr__(self, name):
+        return _Call(self, name)
+
+
+class _Call:
+    def __init__(self, root, path):
+        self.root, self.path = root, path
+
+    def __call__(self, *a):
+        return self
+
+    def __getattr__(self, name):
+        return _Call(self.root, f"{self.path}.{name}")
+
+    def get(self, **kw):
+        r = self.root
+        if self.path.endswith("config"):
+            return {"agent": r.agent_cfg}
+        if self.path.endswith("current"):
+            return {"status": r.state}
+        return {}
+
+    def post(self, **kw):
+        r = self.root
+        r.calls.append((self.path.split(".")[-1], kw))
+        if self.path.endswith("ping") and not r.answers:
+            raise RuntimeError("QEMU guest agent is not running")
+        if self.path.endswith(("monitor", "shutdown")):
+            r.state = "stopped"
+        return {}
+
+
+@pytest.mark.parametrize("agent,answers,expected", [
+    ("1", False, "monitor"),            # switched on, not installed: press the power button
+    ("enabled=1", True, "shutdown"),    # agent answers: normal Proxmox shutdown
+    ("0", False, "shutdown"),           # agent off: Proxmox presses the button itself
+])
+def test_shutdown_without_agent(agent, answers, expected):
+    from ferry.connectors.proxmox import ProxmoxConnector
+
+    c = ProxmoxConnector.__new__(ProxmoxConnector)
+    c.api, c.node = _Node(agent, answers), "pve3"
+    c.shutdown(134, timeout=1)
+    sent = [n for n, _ in c.api.calls if n in ("monitor", "shutdown")]
+    assert sent == [expected]
+    if expected == "monitor":
+        assert c.api.calls[-1][1] == {"command": "system_powerdown"}
+
+
+def test_capture_ignores_powershell_progress_records():
+    # what Windows Server 2022 really sent back: JSON, then CLIXML progress records from stderr
+    out = ('FERRYNET=[{"alias":"Ethernet","dhcp":"Disabled","addresses":[{"prefix":21,"ip":"172.16.2.232",'
+           '"family":"IPv4"}],"gateways":["172.16.0.17"],"dns4":["172.16.1.1","172.16.1.4"],"category":"",'
+           '"mac":"BC-24-11-DB-FC-1A","dns6":[]}]\r\n#< CLIXML\r\n<Objs Version="1.1.0.1"><Obj S="progress"/></Objs>')
+    saved = netkeep.parse_capture(out)
+    assert saved[0]["mac"] == "BC-24-11-DB-FC-1A"
+    assert saved[0]["addresses"] == [{"ip": "172.16.2.232", "prefix": 21, "family": "IPv4"}]
+    assert netkeep.static_adapters(saved)
+
+
+def test_guest_scripts_turn_progress_off():
+    import base64
+
+    cmd = netkeep.ps_command("Get-NetAdapter")
+    script = base64.b64decode(cmd[-1]).decode("utf-16-le")
+    assert script.startswith("$ProgressPreference = 'SilentlyContinue'")
+
+
+def test_missing_settings_reads_what_windows_will_use():
+    saved = [{"mac": "BC-24-11-DB-FC-1A", "alias": "Ethernet", "dhcp": "Disabled",
+              "addresses": [{"ip": "172.16.2.232", "prefix": 21, "family": "IPv4"}], "gateways": ["172.16.0.17"],
+              "dns4": ["172.16.1.1"], "dns6": [], "category": ""}]
+    # what VM 134 really had after the first try: the address stored, but DHCP still on
+    half = 'FERRYCHK=[{"mac":"BC-24-11-DB-FC-1A","dhcp":1,"ips":["172.16.2.232"]}]\r\n'
+    assert netkeep.missing_settings(saved, half) == ["BC-24-11-DB-FC-1A"]
+    good = 'FERRYCHK=[{"mac":"BC-24-11-DB-FC-1A","dhcp":0,"ips":"172.16.2.232"}]'
+    assert netkeep.missing_settings(saved, good) == []
+    assert netkeep.missing_settings(saved, 'FERRYCHK=[]') == ["BC-24-11-DB-FC-1A"]
+    assert "EnableDHCP -Value 0" in netkeep.REAPPLY_PS

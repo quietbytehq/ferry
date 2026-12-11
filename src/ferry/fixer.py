@@ -1,0 +1,432 @@
+"""Apply the Optimize page's fixes to one Proxmox VM.
+
+Order of a run: check drivers -> remember network settings -> Windows settings -> clean shutdown -> optional backup
+-> new config in two steps (attach the new disk entries first, detach the old ones second, so a disk never ends up
+as an orphan) -> check that every disk is attached exactly once -> boot -> put the network settings back.
+If Windows doesn't come back, the exact previous configuration is restored. Only Ferry's own 1 GiB temporary disk
+is ever deleted.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+
+from . import netkeep
+from .audit import disks as audit_disks, nics as audit_nics, os_kind, topology
+from .events import Events
+from .paths import data_dir
+from .winopt import MARKER, TEMP_SLOT, drivers_installed, plan_switch, windows_tweaks
+
+DRIVER_FIXES = {"disks", "nics"}
+CPU_TYPES = ("x86-64-v2-AES", "x86-64-v3", "host")
+MANAGED = re.compile(r"(ide|sata|scsi|virtio|net|unused)\d+|scsihw|boot|cpu|sockets|cores|numa|agent")
+
+VBS_OFF_PS = r"""
+$k = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+New-Item -Path "$k\Scenarios\HypervisorEnforcedCodeIntegrity" -Force | Out-Null
+Set-ItemProperty -Path "$k\Scenarios\HypervisorEnforcedCodeIntegrity" -Name Enabled -Value 0 -Type DWord
+Set-ItemProperty -Path $k -Name EnableVirtualizationBasedSecurity -Value 0 -Type DWord
+'VBSOFF'
+"""
+
+
+@dataclass
+class FixOptions:
+    fixes: set = field(default_factory=set)
+    cpu_type: str = "x86-64-v2-AES"
+    backup_storage: str | None = None
+    keep_ip: bool = True
+    tweaks: bool = True                 # High performance power plan, hibernation and fast startup off
+    remove_vmware_tools: bool = False
+    vbs_off: bool = False
+    drivers_confirmed: bool = False     # "I ran virtio-win-guest-tools.exe" (needed when the agent doesn't answer)
+    boot_timeout: int = 300
+
+
+# ------------------------------------------------------------------ pure planning
+def plan(cfg: dict, opt: FixOptions) -> tuple[dict, list[str]]:
+    """(settings to set, keys to remove afterwards). Settings are applied first, removals second."""
+    sets: dict = {}
+    deletes: list[str] = []
+    s, c, vcpus = topology(cfg)
+    want_disks, want_nics = "disks" in opt.fixes, "nics" in opt.fixes
+    if want_disks or want_nics:
+        changes, dele, _ = plan_switch(cfg, vcpus, disks=want_disks, nics=want_nics)
+        sets.update(changes)
+        deletes += [d for d in dele if d != TEMP_SLOT]
+    if TEMP_SLOT in cfg and ("tempdisk" in opt.fixes or want_disks or want_nics):
+        deletes.append(TEMP_SLOT)
+    if "cpu" in opt.fixes:
+        if opt.cpu_type not in CPU_TYPES:
+            raise ValueError(f"unknown CPU type {opt.cpu_type}")
+        sets["cpu"] = opt.cpu_type
+    if "sockets" in opt.fixes and s > 1:
+        sets["sockets"], sets["cores"] = 1, s * c
+        if str(cfg.get("numa", "0")) == "1":
+            sets["numa"] = 0
+    elif "numa" in opt.fixes and s > 1:
+        sets["numa"] = 1
+    agent = str(cfg.get("agent", "0") or "0")
+    if ("agent" in opt.fixes or want_disks or want_nics) and not (agent.startswith("1") or "enabled=1" in agent):
+        sets["agent"] = "enabled=1"
+    return sets, deletes
+
+
+def preview(cfg: dict, opt: FixOptions) -> list[str]:
+    """Plain lines for the confirmation dialog: 'key: old -> new' and removals."""
+    sets, deletes = plan(cfg, opt)
+    lines = []
+    for k, v in sets.items():
+        old = cfg.get(k)
+        if str(old) != str(v):
+            lines.append(f"{k}: {old if old is not None else '(not set)'}  →  {v}")
+    for k in deletes:
+        what = "Ferry's temporary disk (deleted)" if k == TEMP_SLOT else f"{cfg.get(k)}  (detached here, kept as above)"
+        lines.append(f"{k}: remove {what}")
+    return lines
+
+
+def disk_volumes(cfg: dict) -> dict[str, list[str]]:
+    """volume -> config keys that use it (disks and unused entries; CD drives left out)."""
+    out: dict[str, list[str]] = {}
+    for k in cfg:
+        if re.fullmatch(r"(ide|sata|scsi|virtio|unused)\d+", k):
+            val = str(cfg[k])
+            if "media=cdrom" in val or val.startswith("none"):
+                continue
+            out.setdefault(val.split(",")[0], []).append(k)
+    return out
+
+
+def verify(before: dict, after: dict) -> list[str]:
+    """Problems after the change: every disk of `before` (except the temporary one) attached exactly once and never
+    as 'unused', and every network card's MAC still there."""
+    problems = []
+    temp = str(before.get(TEMP_SLOT, "")).split(",")[0]
+    now = disk_volumes(after)
+    for vol, keys in disk_volumes(before).items():
+        if vol == temp or all(k.startswith("unused") for k in keys):
+            continue
+        got = now.get(vol, [])
+        attached = [k for k in got if not k.startswith("unused")]
+        if len(attached) != 1:
+            problems.append(f"{vol} is attached {len(attached)} times ({', '.join(got) or 'nowhere'})")
+        if any(k.startswith("unused") for k in got):
+            problems.append(f"{vol} is also listed as unused ({', '.join(got)})")
+    def mac_set(cfg):
+        out = set()
+        for k in cfg:
+            if re.fullmatch(r"net\d+", k):
+                m = re.search(r"=([0-9A-Fa-f:]{17})", str(cfg[k]).split(",")[0])
+                if m:
+                    out.add(m.group(1).upper())
+        return out
+    lost = mac_set(before) - mac_set(after)
+    if lost:
+        problems.append(f"network card MAC(s) missing: {', '.join(sorted(lost))}")
+    return problems
+
+
+def restore_plan(before: dict, now: dict) -> tuple[dict, list[str]]:
+    """How to get from `now` back to `before` for the settings Ferry touches (temporary disk excluded)."""
+    sets = {k: v for k, v in before.items() if MANAGED.fullmatch(k) and k != TEMP_SLOT and str(now.get(k)) != str(v)
+            and not k.startswith("unused")}
+    deletes = [k for k in now if MANAGED.fullmatch(k) and k not in before and k != TEMP_SLOT and not k.startswith("unused")]
+    return sets, deletes
+
+
+# ------------------------------------------------------------------ actions
+def _agent_on(cfg: dict) -> bool:
+    a = str(cfg.get("agent", "0") or "0")
+    return a.startswith("1") or "enabled=1" in a
+
+
+def inspect(dst, vmid: int) -> dict:
+    """Read-only facts for the fix dialog."""
+    cfg = dst.config(vmid)
+    st = dst.status(vmid)
+    agent = st == "running" and _agent_on(cfg) and dst.agent_ping(vmid)
+    drivers = None
+    if agent and os_kind(str(cfg.get("ostype", ""))) == "Windows":
+        try:
+            drivers, _ = drivers_installed(dst, vmid)
+        except Exception:  # noqa: BLE001
+            drivers = None
+    try:
+        pending = dst.pending(vmid) if st == "running" else []
+    except Exception:  # noqa: BLE001
+        pending = []
+    try:
+        backups = dst.backup_storages()
+    except Exception:  # noqa: BLE001
+        backups = []
+    return {"cfg": cfg, "status": st, "agent": agent, "drivers": drivers, "backups": backups,
+            "prepared": MARKER + "=" in str(cfg.get("description", "")), "node": dst.node,
+            "pending": [k for k in pending if k != "description"], "network_retry": network_to_retry(vmid, dst) if agent else None}
+
+
+def _apply(dst, vmid: int, sets: dict, deletes: list[str], ev: Events) -> None:
+    """Attach first, detach second; then remove only the temporary disk's 'unused' entry."""
+    temp_vol = None
+    cur = dst.config(vmid)
+    if TEMP_SLOT in deletes:
+        temp_vol = str(cur.get(TEMP_SLOT, "")).split(",")[0]
+    if sets:
+        dst.set_config(vmid, **{k: v for k, v in sets.items()})
+    if deletes:
+        dst.set_config(vmid, delete=",".join(deletes))
+    if temp_vol:
+        after = dst.config(vmid)
+        for k, v in after.items():
+            if k.startswith("unused") and str(v).split(",")[0] == temp_vol:
+                dst.set_config(vmid, delete=k)     # Ferry's own 1 GiB disk: really deleted
+                ev.log(f"Removed Ferry's temporary disk {temp_vol}", "ok")
+
+
+def _rollback(dst, vmid: int, before: dict, ev: Events, start: bool) -> None:
+    ev.stage("Restoring the previous configuration")
+    try:
+        if dst.status(vmid) == "running":
+            dst.stop(vmid)
+            time.sleep(5)
+        sets, deletes = restore_plan(before, dst.config(vmid))
+        _apply(dst, vmid, sets, [d for d in deletes if not d.startswith("unused")], ev)
+        if start:
+            dst.start(vmid)
+        ev.log("Previous configuration restored", "ok")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"Restoring the previous configuration failed too: {e}. Check VM {vmid} in Proxmox; "
+                           f"the settings before Ferry's change are in the Optimize log.") from e
+
+
+def _log_file(vmid: int) -> "object":
+    d = data_dir() / "optimize"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d / f"{time.strftime('%Y%m%dT%H%M%S')}-vm{vmid}.json"
+
+
+def reapply_network(dst, vmid: int, saved: list[dict], ev: Events) -> dict:
+    """Put saved static IP settings back on the adapters with the same MAC. Returns {"ok": [...], "problems": [...]}."""
+    ev.stage("Putting the network settings back on the new network card")
+    try:
+        code, out = dst.agent_exec(vmid, netkeep.ps_command(netkeep.reapply_script(saved)), timeout=180,
+                                   with_code=True)
+        good, bad = netkeep.parse_reapply(out)
+    except Exception as e:  # noqa: BLE001
+        good, bad = [], [f"FAIL {e}"]
+    if not any(b.startswith(("FAIL", "NOTFOUND")) for b in bad):
+        try:   # read back what Windows will really use (read-only)
+            miss = netkeep.missing_settings(saved, dst.agent_exec(vmid, netkeep.ps_command(netkeep.VERIFY_PS),
+                                                                  timeout=60))
+        except Exception as e:  # noqa: BLE001
+            miss, bad = [], bad + [f"GHOST_KEPT could not read the settings back ({e})"]
+        for mac in miss:
+            good = [g for g in good if not g.startswith(f"OK {mac}")]
+            bad.append(f"FAIL {mac} Windows still has DHCP on or lacks the address after the change")
+    for g in good:
+        ev.log(g, "ok")
+    for b in bad:
+        ev.log(b, "warn")
+    if any(b.startswith(("FAIL", "NOTFOUND")) for b in bad):
+        ev.log("Some settings couldn't be put back. Use 'Put the network settings back' in the Fix dialog to try "
+               "again, or enter them by hand: " + netkeep.describe(saved), "warn")
+    return {"ok": good, "problems": bad}
+
+
+def saved_network(vmid: int) -> list[dict] | None:
+    """The static network settings Ferry saved for this VM in its latest Optimize run that saved any."""
+    d = data_dir() / "optimize"
+    for f in sorted(d.glob(f"*-vm{vmid}.json"), reverse=True):
+        try:
+            rep = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if rep.get("network"):
+            return rep["network"] if netkeep.static_adapters(rep["network"]) else None
+    return None
+
+
+def network_to_retry(vmid: int, dst=None) -> list[dict] | None:
+    """Saved static settings that Windows doesn't hold. With a connection and a guest agent this is checked inside
+    Windows (read-only); without one, any saved settings count, so the dialog can open and check."""
+    saved = saved_network(vmid)
+    if not saved or dst is None:
+        return saved
+    try:
+        out = dst.agent_exec(vmid, netkeep.ps_command(netkeep.VERIFY_PS), timeout=60)
+        return saved if netkeep.missing_settings(saved, out) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def retry_network(dst, vmid: int, ev: Events) -> str:
+    saved = saved_network(vmid)
+    if not saved:
+        return "Nothing to put back."
+    if not dst.agent_ping(vmid):
+        raise RuntimeError("The guest agent doesn't answer: start the VM and wait until Windows is up")
+    res = reapply_network(dst, vmid, saved, ev)
+    if any(b.startswith(("FAIL", "NOTFOUND")) for b in res["problems"]):
+        raise RuntimeError("Some settings still couldn't be put back. Enter them by hand: " + netkeep.describe(saved))
+    return "Network settings put back: " + netkeep.describe(saved)
+
+
+def restart_vm(dst, vmid: int, ev: Events) -> str:
+    """Full power-off and start, so changes that wait for a restart (CD drive, agent, controller) take effect."""
+    ev.stage("Restarting the VM so the CD drive and the guest agent setting take effect")
+    dst.shutdown(vmid, timeout=300)
+    dst.start(vmid)
+    ev.log("VM restarted", "ok")
+    return ("VM restarted. In Windows, open the CD drive and run virtio-win-guest-tools.exe, then come back and "
+            "apply the changes.")
+
+
+def prepare(dst, vmid: int, restart: bool, ev: Events) -> str:
+    """Step 1 for disks/network: attach the virtio-win ISO and a temporary VirtIO disk, turn the agent on."""
+    from .winopt import prepare_virtio
+
+    ev.stage("Attaching the virtio-win drivers")
+    prepare_virtio(dst, vmid, None, None, ev)
+    if restart and dst.status(vmid) == "running":
+        restart_vm(dst, vmid, ev)
+    return ("Drivers attached. In Windows, open the CD drive and run virtio-win-guest-tools.exe "
+            "(it installs the drivers and the guest agent), then come back and apply the changes.")
+
+
+def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
+    """Run the fixes; returns a summary dict (also written to the Optimize log)."""
+    before = dst.config(vmid)
+    name = str(before.get("name") or vmid)
+    was_running = dst.status(vmid) == "running"
+    need_drivers = bool(opt.fixes & DRIVER_FIXES)
+    win = os_kind(str(before.get("ostype", ""))) == "Windows"
+    rep = {"vm": name, "vmid": vmid, "node": dst.node, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "fixes": sorted(opt.fixes), "before": before, "result": "failed"}
+    path = _log_file(vmid)
+
+    def save():
+        try:
+            path.write_text(json.dumps(rep, indent=1, default=str))
+        except OSError:
+            pass
+
+    try:
+        agent = was_running and _agent_on(before) and dst.agent_ping(vmid)
+        if need_drivers:
+            if not win:
+                raise RuntimeError("Disk and network changes are only for Windows 10/11 and Server 2016 or newer")
+            ev.stage("Checking the VirtIO drivers inside Windows")
+            if agent:
+                ok, detail = drivers_installed(dst, vmid)
+                if not ok:
+                    raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
+                ev.log(detail, "ok")
+            elif opt.drivers_confirmed:
+                ev.log("The guest agent doesn't answer: going ahead on your confirmation that "
+                       "virtio-win-guest-tools.exe ran", "warn")
+            else:
+                raise RuntimeError("The guest agent doesn't answer, so Ferry can't check the drivers. Run "
+                                   "virtio-win-guest-tools.exe in Windows, restart the VM, or tick 'I ran it'.")
+
+        saved_net = None
+        if need_drivers and "nics" in opt.fixes and opt.keep_ip:
+            if agent:
+                ev.stage("Saving the network settings inside Windows")
+                code, out = dst.agent_exec(vmid, netkeep.ps_command(netkeep.CAPTURE_PS), timeout=120, with_code=True)
+                saved_net = netkeep.parse_capture(out)
+                rep["network"] = saved_net
+                save()
+                ev.log(f"Saved: {netkeep.describe(saved_net)}", "ok")
+            else:
+                ev.log("The guest agent doesn't answer, so the network settings can't be saved: note any static "
+                       "IP address now, you may have to enter it again", "warn")
+
+        if agent and win and (opt.tweaks or opt.remove_vmware_tools):
+            ev.stage("Applying Windows settings through the guest agent")
+            rep["tweaks"] = windows_tweaks(dst, vmid, ev, opt.remove_vmware_tools, power=opt.tweaks)
+        if agent and win and opt.vbs_off:
+            code, out = dst.agent_exec(vmid, netkeep.ps_command(VBS_OFF_PS), timeout=60, with_code=True)
+            ev.log("Memory Integrity / VBS turned off (takes effect at this restart)" if "VBSOFF" in out
+                   else f"Turning off VBS failed: {out.strip()[-160:]}", "ok" if "VBSOFF" in out else "warn")
+
+        sets, deletes = plan(before, opt)
+        if not sets and not deletes:
+            rep["result"] = "nothing to change"
+            save()
+            return rep
+
+        if was_running:
+            ev.stage("Shutting the VM down cleanly")
+            dst.shutdown(vmid, timeout=300)
+        if opt.backup_storage:
+            ev.stage(f"Backing up VM {vmid} to {opt.backup_storage} (stop mode)")
+            rep["backup"] = dst.backup(vmid, opt.backup_storage, ev)
+            save()
+            ev.log(f"Backup: {rep['backup']} (restore point)", "ok")
+
+        ev.stage("Changing the VM configuration")
+        try:
+            _apply(dst, vmid, sets, deletes, ev)
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"Proxmox refused the change: {e}", "error")
+            _rollback(dst, vmid, before, ev, start=was_running)
+            raise RuntimeError(f"Proxmox refused the change ({e}); the previous configuration is back") from e
+        after = dst.config(vmid)
+        problems = verify(before, after)
+        if problems:
+            ev.log("Check after the change failed: " + "; ".join(problems), "error")
+            _rollback(dst, vmid, before, ev, start=was_running)
+            raise RuntimeError("The new configuration didn't check out (" + "; ".join(problems) +
+                               "); the previous configuration is back")
+        for k, v in sets.items():
+            ev.log(f"{k}: {v}")
+        rep["after"] = after
+        save()
+
+        if not was_running and not need_drivers:
+            rep["result"] = "success"
+            save()
+            return rep
+
+        # proof that the guest booted: the agent if it answered before (or the driver tools just installed it),
+        # otherwise only that the VM keeps running
+        expect_agent = agent or need_drivers
+        ev.stage(f"Starting the VM, waiting up to {opt.boot_timeout}s for {'Windows' if win else 'the guest'}")
+        dst.start(vmid)
+        t0 = time.time()
+        up = False
+        while time.time() - t0 < opt.boot_timeout:
+            time.sleep(10)
+            if expect_agent and dst.agent_ping(vmid):
+                up = True
+                break
+            if not expect_agent and time.time() - t0 >= 30:
+                up = dst.status(vmid) == "running"
+                break
+        if not up:
+            ev.log("The guest did not come back within the time limit", "error")
+            _rollback(dst, vmid, before, ev, start=True)
+            raise RuntimeError("Windows didn't come back within the time limit; the previous configuration is back "
+                               "and the VM was started again")
+        ev.log("The VM is up", "ok")
+
+        if saved_net and netkeep.static_adapters(saved_net):
+            rep["network_restored"] = reapply_network(dst, vmid, saved_net, ev)
+        elif saved_net:
+            ev.log("All network cards use DHCP: nothing to put back", "ok")
+
+        if need_drivers:
+            desc = re.sub(rf"\n?{MARKER}=\S*", "", str(after.get("description", ""))).strip()
+            dst.set_config(vmid, description=(desc + "\nOptimized by Ferry").strip())
+        rep["result"] = "success"
+        save()
+        return rep
+    except Exception as e:  # noqa: BLE001
+        rep["error"] = str(e)
+        save()
+        raise
+    finally:
+        rep["log"] = str(path)

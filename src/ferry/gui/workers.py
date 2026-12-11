@@ -127,10 +127,18 @@ def start(fn, *args, on_done=None, on_error=None, with_events=False) -> Task:
         t.signals.error.connect(err_cb)
 
     def on_trust(e):
-        if not with_events and ask_trust(e):
-            start(fn, *args, on_done=on_done, on_error=on_error)   # same job again, now trusted
-        elif err_cb:
-            err_cb(str(e) if with_events else f"Not trusted: {e}")
+        if not with_events:
+            if ask_trust(e):
+                start(fn, *args, on_done=on_done, on_error=on_error)   # same job again, now trusted
+            elif err_cb:
+                err_cb(f"Not trusted: {e}")
+            return
+        # a job with live progress stops before it changes anything when it meets an unknown host:
+        # ask now, and let the user start it again (its progress view belongs to the first run)
+        trusted = ask_trust(e)
+        if err_cb:
+            err_cb(f"{e.host} is now trusted. Nothing was changed yet: start the step again to continue."
+                   if trusted else f"Not trusted: {e}")
 
     t.signals.trust.connect(on_trust)
     Task._alive.add(t)

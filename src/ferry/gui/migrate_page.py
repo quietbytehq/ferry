@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .. import config as cfg
 from ..connectors import connect
+from ..legal import DISCLAIMER
 from ..migrate import Options, plan, run
 from ..preflight import FAIL, OK, WARN, Check, PreflightResult
 from ..models import OSFamily, VMSpec, human
@@ -780,7 +781,8 @@ class MigratePage(QWidget):
         msg = (f"Migrate {what} to {dst} ({self.storage_combo.currentData()})"
                + (f", starting {when.toString('ddd d MMM, HH:mm')}" if when else "") + "?\n\n"
                "A source VM must stay powered off while it is copied. The source itself is not changed."
-               + ("\n\nKeep Ferry open and this computer awake until then." if when else ""))
+               + ("\n\nKeep Ferry open and this computer awake until then." if when else "")
+               + "\n\n" + DISCLAIMER)
         if QMessageBox.question(self, "Start migration", msg) != QMessageBox.Yes:
             return False
         self._run_src, self._run_dst, self._run_opt = self.endpoints[self.src_combo.currentData()], self.endpoints[dst], self._options()
@@ -934,7 +936,7 @@ class MigratePage(QWidget):
             return False
         done = {str(d.get("index", i)): d for i, d in enumerate(report.get("disks", [])) if d.get("verified")}
         msg = (f"Resume migrating '{report['vm']}' to {report['destination']}?\n\n{len(done)} finished disk(s) are kept; "
-               "Ferry continues with the rest, using the same options as before.")
+               "Ferry continues with the rest, using the same options as before.\n\n" + DISCLAIMER)
         if QMessageBox.question(self, "Resume migration", msg) != QMessageBox.Yes:
             return False
         opt = options_from_dict(report.get("options") or {})
