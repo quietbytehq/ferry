@@ -150,10 +150,10 @@ def inspect(dst, vmid: int) -> dict:
     cfg = dst.config(vmid)
     st = dst.status(vmid)
     agent = st == "running" and _agent_on(cfg) and dst.agent_ping(vmid)
-    drivers = None
+    drivers, drivers_detail = None, ""
     if agent and os_kind(str(cfg.get("ostype", ""))) == "Windows":
         try:
-            drivers, _ = drivers_installed(dst, vmid)
+            drivers, drivers_detail = drivers_installed(dst, vmid)
         except Exception:  # noqa: BLE001
             drivers = None
     try:
@@ -164,7 +164,8 @@ def inspect(dst, vmid: int) -> dict:
         backups = dst.backup_storages()
     except Exception:  # noqa: BLE001
         backups = []
-    return {"cfg": cfg, "status": st, "agent": agent, "drivers": drivers, "backups": backups,
+    return {"cfg": cfg, "status": st, "agent": agent, "drivers": drivers, "drivers_detail": drivers_detail,
+            "temp_disk": bool(ferry_temp_disk(cfg)), "backups": backups,
             "prepared": MARKER + "=" in str(cfg.get("description", "")), "node": dst.node,
             "pending": [k for k in pending if k != "description"], "network_retry": network_to_retry(vmid, dst) if agent else None}
 
@@ -353,7 +354,7 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
                 raise RuntimeError("The guest agent doesn't answer, so Ferry can't see whether the VirtIO drivers are "
                                    "installed. Run virtio-win-guest-tools.exe from the virtio-win CD inside Windows "
                                    "(it installs the drivers and the agent), then try again")
-            ok, detail = drivers_installed(dst, vmid)
+            ok, detail = drivers_installed(dst, vmid, boot_disk="disks" in opt.fixes)
             if not ok:
                 raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
             ev.log(detail, "ok")

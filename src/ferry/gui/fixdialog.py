@@ -365,15 +365,20 @@ class FixDialog(QDialog):
                 "a small temporary disk in the VM and turns the guest agent on. Then, inside Windows, run virtio-win-guest-tools.exe from the CD; it installs "
                 "the drivers and the guest agent. Ferry then sees the drivers by itself.")
             waiting = self.info["prepared"] and self.info["status"] == "running" and bool(self.info.get("pending"))
+            # drivers in the store but vioscsi not boot-start, and Ferry's temporary disk is gone: add it again
+            reattach = (agent and self.info["prepared"] and not self.info.get("temp_disk") and not waiting
+                        and self.info.get("drivers_detail", "").startswith("The VirtIO SCSI driver is installed"))
+            if reattach:
+                self.drv_text.setText(self.info["drivers_detail"] + ".")
             if waiting:
                 self.drv_text.setText(
                     "The virtio-win CD is attached but the VM hasn't been fully restarted yet, so Windows can't see it "
                     "(still waiting: " + ", ".join(self.info["pending"]) + "). Click 'Restart the VM…', then run "
                     "virtio-win-guest-tools.exe from the CD inside Windows.")
             self.prep_btn.setText("Restart the VM…" if waiting else "Attach the drivers…")
-            self.prep_btn.setVisible(waiting or not self.info["prepared"])
+            self.prep_btn.setVisible(waiting or reattach or not self.info["prepared"])
             self.restart.setVisible(not self.info["prepared"] and self.info["status"] == "running")
-            watching = (self.info["prepared"] and self.info["status"] == "running" and not waiting)
+            watching = (self.info["prepared"] and self.info["status"] == "running" and not waiting and not reattach)
             self.waiting_lbl.setVisible(watching)
             if watching:
                 self.waiting_lbl.setText(
@@ -388,7 +393,6 @@ class FixDialog(QDialog):
         elif self.poll.isActive():
             self.poll.stop()
             self.waiting_lbl.hide()
-            self.guide.setVisible(not waiting)
         lines = preview(self.info["cfg"], o)
         steps = []
         if o.backup_storage:
@@ -466,7 +470,7 @@ class FixDialog(QDialog):
         self._wire(t)
 
     def _prepare(self):
-        if self.info["prepared"]:
+        if self.info["prepared"] and self.info.get("temp_disk", True):
             if not self._confirm("Shut the VM down and start it again, so the CD drive and the guest agent setting "
                                  "take effect?"):
                 return
@@ -475,7 +479,7 @@ class FixDialog(QDialog):
                               on_done=lambda m: self._finish(True, m), on_error=lambda e: self._finish(False, e))
             self._wire(t)
             return
-        restart = self.restart.isChecked() and self.info["status"] == "running"
+        restart = self.restart.isChecked() and self.info["status"] == "running" and not self.info["prepared"]
         if not self._confirm("Attach the virtio-win CD and a 1 GiB temporary disk, and turn the guest agent on?"
                              + ("\nThe VM is shut down and started again." if restart else
                                 "\nThe changes take effect at the VM's next full power-off and start.")):

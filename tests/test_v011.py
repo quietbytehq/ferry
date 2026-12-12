@@ -229,7 +229,12 @@ class FakePVE:
         else:
             import base64
             text = base64.b64decode(script).decode("utf-16-le")
-            if "FERRYNET=" in text:
+            if "FERRYDRV" in text:
+                state = self.drivers if isinstance(self.drivers, str) else ("ok" if self.drivers else "none")
+                out = {"ok": "FERRYDRV vioscsi_inf=True netkvm_inf=True vioscsi_start=0",
+                       "staged": "FERRYDRV vioscsi_inf=True netkvm_inf=True vioscsi_start=-1",
+                       "none": "FERRYDRV vioscsi_inf=False netkvm_inf=False vioscsi_start=-1"}[state]
+            elif "FERRYNET=" in text:
                 out = self.net_out or 'FERRYNET=[{"mac":"BC-24-11-AA-BB-CC","alias":"Ethernet","dhcp":"Disabled",' \
                                       '"addresses":[{"ip":"172.16.0.90","prefix":24,"family":"IPv4"}],' \
                                       '"gateways":["172.16.0.1"],"dns4":["172.16.0.10"],"dns6":[],"category":"Private"}]'
@@ -683,3 +688,19 @@ def test_ignored_shutdown_waits_for_the_user_instead_of_failing(monkeypatch):
             return "running"
     with pytest.raises(RuntimeError, match="still running after waiting 15 minutes, so nothing was changed"):
         fixer.power_off(Never(), 130, ev)
+
+
+
+def test_staged_driver_without_a_virtio_disk_is_not_enough(tmp_path, monkeypatch):
+    """What happened to VM 130: vioscsi.inf was in the driver store, but Ferry's temporary disk had been removed, so
+    Windows never made vioscsi a boot-start service and couldn't boot from the VirtIO disk."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG, drivers="staged")
+    with pytest.raises(RuntimeError, match="hasn't set it up to start at boot"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}), Events())
+    assert pve.cfg == WIN_CFG and pve.state == "running"
+    from ferry import winopt
+
+    assert winopt.drivers_installed(pve, 134, boot_disk=False)[0] is True     # a network-only fix is fine
+    info = fixer.inspect(pve, 134)
+    assert info["drivers"] is False and info["drivers_detail"].startswith("The VirtIO SCSI driver is installed")

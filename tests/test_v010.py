@@ -171,3 +171,28 @@ def test_windows_options_reach_the_engine_from_the_checks_page(page):
     page._apply_dest_type("hyperv")                                # options that don't apply stay off
     opt = page._options()
     assert opt.win is None and not opt.checksum
+
+
+def test_fix_dialog_enables_apply_when_drivers_appear_while_waiting(page):
+    """0.11.3 bug: after waiting for the drivers, the refresh that saw them crashed and Apply stayed grey."""
+    import json
+    from pathlib import Path
+
+    from ferry.audit import audit_cluster
+    from ferry.config import Endpoint
+    from ferry.gui import fixdialog
+
+    d = json.loads((Path(__file__).parent / "audit_fixture.json").read_text())
+    a = next(x for x in audit_cluster(d["vms"], d["nodes"])[0] if x.fixes and "disks" in x.fixes)
+    cfg = next(v["cfg"] for v in d["vms"] if v["vmid"] == a.vmid)
+    orig = fixdialog.workers.start
+    fixdialog.workers.start = lambda *x, **k: None
+    try:
+        dlg = fixdialog.FixDialog(None, Endpoint(name="c", type="proxmox", host="h", user="root@pam"), a, False)
+        base = {"cfg": cfg, "status": "running", "node": "pve3", "backups": [], "pending": [], "prepared": True}
+        dlg._inspected(dict(base, agent=False, drivers=None))
+        assert dlg.poll.isActive() and not dlg.apply_btn.isEnabled()
+        dlg._polled(dict(base, agent=True, drivers=True))
+        assert dlg.apply_btn.isEnabled() and not dlg.poll.isActive()
+    finally:
+        fixdialog.workers.start = orig

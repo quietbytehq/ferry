@@ -239,12 +239,33 @@ def check_iso(dst, iso: str, ev: Events) -> str:
 
 
 # --------------------------------------------------------------------------- phase 2: switch
-def drivers_installed(dst, vmid: int) -> tuple[bool, str]:
-    out = dst.agent_exec(vmid, ["pnputil.exe", "/enum-drivers"], timeout=120)
-    low = out.lower()
-    have = {d: (f"{d}.inf" in low) for d in ("vioscsi", "netkvm")}
-    missing = [d for d, ok in have.items() if not ok]
-    return not missing, ("vioscsi and netkvm drivers present" if not missing else f"missing driver(s): {', '.join(missing)}")
+# Read-only. A driver package in the store is not enough for the boot disk: Windows makes vioscsi a boot-start
+# service (Start=0) only after it has seen a VirtIO SCSI disk. Without that, Windows can't boot from the new disk.
+DRIVER_CHECK_PS = r"""
+$drv = (pnputil.exe /enum-drivers | Out-String).ToLower()
+$k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\vioscsi' -ErrorAction SilentlyContinue
+$start = if ($k) { [int]$k.Start } else { -1 }
+'FERRYDRV vioscsi_inf=' + $drv.Contains('vioscsi.inf') + ' netkvm_inf=' + $drv.Contains('netkvm.inf') + ' vioscsi_start=' + $start
+"""
+
+NOT_ACTIVE = ("The VirtIO SCSI driver is installed but Windows hasn't set it up to start at boot yet: it does that only "
+              "after it has seen a VirtIO SCSI disk. Click 'Attach the drivers…' so Ferry adds its small temporary disk; "
+              "Windows then sets the driver up by itself within a minute")
+
+
+def drivers_installed(dst, vmid: int, boot_disk: bool = True) -> tuple[bool, str]:
+    from .netkeep import ps_command
+
+    out = dst.agent_exec(vmid, ps_command(DRIVER_CHECK_PS), timeout=120)
+    m = re.search(r"FERRYDRV vioscsi_inf=(\w+) netkvm_inf=(\w+) vioscsi_start=(-?\d+)", out or "")
+    if not m:
+        raise RuntimeError("no answer from the driver check inside Windows")
+    missing = [d for d, ok in (("vioscsi", m.group(1)), ("netkvm", m.group(2))) if ok.lower() != "true"]
+    if missing:
+        return False, f"missing driver(s): {', '.join(missing)}"
+    if boot_disk and int(m.group(3)) != 0:
+        return False, NOT_ACTIVE
+    return True, "vioscsi (boot-start) and netkvm drivers present"
 
 
 HIGH_PERF = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
