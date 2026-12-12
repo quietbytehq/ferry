@@ -292,8 +292,13 @@ class ConnectionDialog(QDialog):
             return "Give the connection a name."
         if ep.name in self.existing and (not self.original or self.original.name != ep.name):
             return f"A connection named '{ep.name}' already exists."
+        if ep.name.startswith("__"):
+            return "Names starting with two underscores are reserved for Ferry itself."
         if not ep.host:
             return "Enter the host."
+        bad = cfg.bad_endpoint(ep.host, ep.user)
+        if bad:
+            return bad
         if ep.auth == "token":
             if not ep.token_id or "!" not in ep.token_id:
                 return "Enter the API token ID as user@realm!tokenname."

@@ -171,3 +171,16 @@ def save(endpoints: dict[str, Endpoint], path: Path | str | None = None) -> Path
     except OSError:
         pass
     return path
+
+
+def bad_endpoint(host: str, user: str) -> str | None:
+    """Why this host or user name can't be used, or None. Both end up as arguments of ssh and in URLs: a leading
+    '-' would be read as an option, and spaces or control characters have no place in either (audit L4)."""
+    for what, v in (("host", host or ""), ("user name", user or "")):
+        if v.startswith("-"):
+            return f"The {what} can't start with '-'."
+        if any(ord(ch) < 32 for ch in v) or (what == "host" and any(ch.isspace() for ch in v)):
+            return f"The {what} can't contain {'spaces or ' if what == 'host' else ''}control characters."
+    if host and any(ch in host for ch in "/@?#"):
+        return "Enter only the host name or IP address, without user@, a path or https://."
+    return None

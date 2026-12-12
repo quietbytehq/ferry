@@ -352,8 +352,12 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
                  + (", MACs kept" if opt.keep_mac else ", new MACs")))
     if spec.os_family == OSFamily.WINDOWS and (bus == "scsi" or nic == "virtio"):
         pf.add(Check("Windows drivers", WARN, "VirtIO selected: the guest needs VirtIO drivers installed first or it won't boot / have network"))
-    if bus == "ide" and len(spec.disks) > 4:
-        pf.add(Check("Disk slots", FAIL, f"{len(spec.disks)} disks but IDE has only 4 slots: choose SATA"))
+    limit = {"ide": 4, "sata": 6, "scsi": 30, "virtio": 16}.get(bus, 30)      # scsi30 is kept for Ferry's own use
+    if len(spec.disks) > limit:
+        better = {"ide": "choose SATA or SCSI", "sata": "choose SCSI"}.get(bus, "this VM has too many disks for Ferry")
+        pf.add(Check("Disk slots", FAIL, f"{len(spec.disks)} disks but {bus.upper()} has only {limit} slots: {better}"))
+    if len(spec.nics) > 32:
+        pf.add(Check("Network cards", FAIL, f"{len(spec.nics)} network cards; Proxmox allows 32"))
     if OLD_GUEST.search(spec.guest_id or ""):
         safe = bus == "ide" and nic == "e1000"
         pf.add(Check("Old guest OS", OK if safe else WARN,
@@ -569,6 +573,8 @@ def _resumed_disk(i: int, disk, done: dict) -> DiskResult:
 
 # ---------------------------------------------------------------------------- proxmox
 def _curl_config(user: str, password: str) -> str:
+    if any(ch in user + password for ch in "\r\n\0"):
+        raise ValueError("The user name or password contains a line break, which Ferry can't pass on safely")
     esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')  # noqa: E731
     return f'user = "{esc(user)}:{esc(password)}"\n'
 

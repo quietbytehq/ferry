@@ -62,7 +62,9 @@ def plan(cfg: dict, opt: FixOptions) -> tuple[dict, list[str]]:
     if "cpu" in opt.fixes:
         if opt.cpu_type not in CPU_TYPES:
             raise ValueError(f"unknown CPU type {opt.cpu_type}")
-        sets["cpu"] = opt.cpu_type
+        # keep what the admin added to the cpu line (flags=…, hidden=…), change only the model
+        extra = [o for o in str(cfg.get("cpu", "")).split(",")[1:] if o and not o.startswith("cputype=")]
+        sets["cpu"] = ",".join([opt.cpu_type] + extra)
     if "sockets" in opt.fixes and s > 1:
         sets["sockets"], sets["cores"] = 1, s * c
         if str(cfg.get("numa", "0")) == "1":
@@ -71,8 +73,18 @@ def plan(cfg: dict, opt: FixOptions) -> tuple[dict, list[str]]:
         sets["numa"] = 1
     agent = str(cfg.get("agent", "0") or "0")
     if ("agent" in opt.fixes or want_disks or want_nics) and not (agent.startswith("1") or "enabled=1" in agent):
-        sets["agent"] = "enabled=1"
+        keep = [o for o in agent.split(",") if "=" in o and not o.startswith("enabled=")]   # fstrim…, type=…
+        sets["agent"] = ",".join(["enabled=1"] + keep)
     return sets, deletes
+
+
+VOLATILE = ("digest", "lock", "meta", "vmgenid")
+
+
+def drift(seen: dict, now: dict) -> list[str]:
+    """Config keys that differ between what the user looked at and what the VM has now (audit H6)."""
+    keys = (set(seen) | set(now)) - set(VOLATILE)
+    return sorted(k for k in keys if str(seen.get(k, "")) != str(now.get(k, "")))
 
 
 def preview(cfg: dict, opt: FixOptions) -> list[str]:
@@ -248,7 +260,7 @@ def reapply_network(dst, vmid: int, saved: list[dict], ev: Events) -> dict:
     return {"ok": good, "problems": bad}
 
 
-def saved_network(vmid: int) -> list[dict] | None:
+def saved_network(vmid: int, dst=None) -> list[dict] | None:
     """The static network settings Ferry saved for this VM in its latest Optimize run that saved any."""
     d = data_dir() / "optimize"
     for f in sorted(d.glob(f"*-vm{vmid}.json"), reverse=True):
@@ -257,14 +269,28 @@ def saved_network(vmid: int) -> list[dict] | None:
         except (OSError, ValueError):
             continue
         if rep.get("network"):
+            if dst is not None:
+                # the same VMID on another cluster, or reused for another VM, is not this VM (audit M10)
+                if rep.get("cluster") not in (None, _cluster_id(dst)):
+                    continue
+                try:
+                    if rep.get("vm") and str(dst.config(vmid).get("name") or vmid) != str(rep["vm"]):
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
             return rep["network"] if netkeep.static_adapters(rep["network"]) else None
     return None
+
+
+def _cluster_id(dst) -> str:
+    ep = getattr(dst, "ep", None)
+    return str(getattr(ep, "host", "") or "")
 
 
 def network_to_retry(vmid: int, dst=None) -> list[dict] | None:
     """Saved static settings that Windows doesn't hold. With a connection and a guest agent this is checked inside
     Windows (read-only); without one, any saved settings count, so the dialog can open and check."""
-    saved = saved_network(vmid)
+    saved = saved_network(vmid, dst)
     if not saved or dst is None:
         return saved
     try:
@@ -275,7 +301,7 @@ def network_to_retry(vmid: int, dst=None) -> list[dict] | None:
 
 
 def retry_network(dst, vmid: int, ev: Events) -> str:
-    saved = saved_network(vmid)
+    saved = saved_network(vmid, dst)
     if not saved:
         return "Nothing to put back."
     if not dst.agent_ping(vmid):
@@ -330,15 +356,21 @@ def prepare(dst, vmid: int, restart: bool, ev: Events) -> str:
             "(it installs the drivers and the guest agent), then come back and apply the changes.")
 
 
-def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
-    """Run the fixes; returns a summary dict (also written to the Optimize log)."""
+def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events, expected: dict | None = None) -> dict:
+    """Run the fixes; returns a summary dict (also written to the Optimize log).
+    expected: the configuration the user's preview was made from; any difference stops the run before a change."""
     before = dst.config(vmid)
+    if expected is not None:
+        changed = drift(expected, before)
+        if changed:
+            raise RuntimeError("This VM's configuration changed since you looked at it (" + ", ".join(changed[:6])
+                               + "). Nothing was changed. Click 'Check again', read the preview, then apply")
     name = str(before.get("name") or vmid)
     was_running = dst.status(vmid) == "running"
     need_drivers = bool(opt.fixes & DRIVER_FIXES)
     win = os_kind(str(before.get("ostype", ""))) == "Windows"
     rep = {"vm": name, "vmid": vmid, "node": dst.node, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-           "fixes": sorted(opt.fixes), "before": before, "result": "failed"}
+           "fixes": sorted(opt.fixes), "before": before, "result": "failed", "cluster": _cluster_id(dst)}
     path = _log_file(vmid)
 
     def save():
@@ -379,14 +411,6 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
                 ev.log("The guest agent doesn't answer, so the network settings can't be saved: note any static "
                        "IP address now, you may have to enter it again", "warn")
 
-        if agent and win and (opt.tweaks or opt.remove_vmware_tools):
-            ev.stage("Applying Windows settings through the guest agent")
-            rep["tweaks"] = windows_tweaks(dst, vmid, ev, opt.remove_vmware_tools, power=opt.tweaks)
-        if agent and win and opt.vbs_off:
-            code, out = dst.agent_exec(vmid, netkeep.ps_command(VBS_OFF_PS), timeout=60, with_code=True)
-            ev.log("Memory Integrity / VBS turned off (takes effect at this restart)" if "VBSOFF" in out
-                   else f"Turning off VBS failed: {out.strip()[-160:]}", "ok" if "VBSOFF" in out else "warn")
-
         sets, deletes = plan(before, opt)
         if not sets and not deletes:
             rep["result"] = "nothing to change"
@@ -414,6 +438,17 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
             save()
             ev.log(f"Backup: {rep['backup']} (restore point)", "ok")
 
+        now = dst.config(vmid)
+        changed = drift(before, now)
+        if changed:      # someone edited the VM during the shutdown or the backup: the plan no longer fits
+            if was_running:
+                try:
+                    dst.start(vmid)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise RuntimeError("The VM's configuration was changed by someone else during the run ("
+                               + ", ".join(changed[:6]) + "). Ferry changed nothing"
+                               + (" and started the VM again." if was_running else "."))
         ev.stage("Changing the VM configuration")
         try:
             _apply(dst, vmid, sets, deletes, ev)
@@ -442,7 +477,13 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
         # otherwise only that the VM keeps running
         expect_agent = agent or need_drivers
         ev.stage(f"Starting the VM, waiting up to {opt.boot_timeout}s for {'Windows' if win else 'the guest'}")
-        dst.start(vmid)
+        try:
+            dst.start(vmid)
+        except Exception as e:  # noqa: BLE001
+            ev.log(f"The VM didn't start with the new configuration: {e}", "error")
+            _rollback(dst, vmid, before, ev, start=was_running)
+            raise RuntimeError(f"The VM didn't start with the new configuration ({e}); the previous configuration "
+                               "is back" + (" and the VM was started again" if was_running else "")) from e
         t0 = time.time()
         up = False
         while time.time() - t0 < opt.boot_timeout:
@@ -450,7 +491,7 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
             if expect_agent and dst.agent_ping(vmid):
                 up = True
                 break
-            if not expect_agent and time.time() - t0 >= 30:
+            if not expect_agent and time.time() - t0 >= 90:
                 up = dst.status(vmid) == "running"
                 break
         if not up:
@@ -465,9 +506,22 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
         elif saved_net:
             ev.log("All network cards use DHCP: nothing to put back", "ok")
 
+        # Windows settings come last: the backup and any rollback above hold Windows as it was (audit M1)
+        agent = dst.agent_ping(vmid)
+        if agent and win and (opt.tweaks or opt.remove_vmware_tools):
+            ev.stage("Applying Windows settings through the guest agent")
+            rep["tweaks"] = windows_tweaks(dst, vmid, ev, opt.remove_vmware_tools, power=opt.tweaks)
+        if agent and win and opt.vbs_off:
+            code, out = dst.agent_exec(vmid, netkeep.ps_command(VBS_OFF_PS), timeout=60, with_code=True)
+            ev.log("Memory Integrity / VBS turned off (takes effect at the next restart)" if "VBSOFF" in out
+                   else f"Turning off VBS failed: {out.strip()[-160:]}", "ok" if "VBSOFF" in out else "warn")
+
         if need_drivers:
             desc = re.sub(rf"\n?{MARKER}=\S*", "", str(after.get("description", ""))).strip()
-            dst.set_config(vmid, description=(desc + "\nOptimized by Ferry").strip())
+            try:
+                dst.set_config(vmid, description=(desc + "\nOptimized by Ferry").strip())
+            except Exception as e:  # noqa: BLE001
+                ev.log(f"Couldn't update the VM's notes ({e}); everything else is done", "warn")
         net = rep.get("network_restored") or {}
         if any(str(b).startswith(("FAIL", "NOTFOUND")) for b in net.get("problems", [])):
             rep["result"] = "success with warnings"     # the VM works, but its IP settings need attention (audit M9)

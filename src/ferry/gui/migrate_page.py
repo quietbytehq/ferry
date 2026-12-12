@@ -201,7 +201,7 @@ class MigratePage(QWidget):
             r = inventory.rows(chosen)
             xlsx.write(path, "Inventory", r, inventory.WIDTHS, bold_rows=(0, len(r) - 1))
             self.choose_banner.show_msg("ok", f"Saved {len(chosen)} VMs to {path}")
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.choose_banner.show_msg("fail", f"Could not save the file. {e}")
 
     def set_endpoints(self, endpoints: dict[str, cfg.Endpoint]):
@@ -778,7 +778,10 @@ class MigratePage(QWidget):
         names = list(self.batch_ok) if self._is_batch() else [self.spec.name]
         when = self.when.dateTime() if self.later.isChecked() else None
         if when is not None and when <= QDateTime.currentDateTime():
-            when = None
+            QMessageBox.information(self, "Start time has passed",
+                                    f"The start time ({when.toString('ddd d MMM, HH:mm')}) is already over. Pick a "
+                                    "new time, or untick 'Start later' to start now.")
+            return
         what = f"'{names[0]}'" if len(names) == 1 else f"{len(names)} VMs, one after another,"
         msg = (f"Migrate {what} to {dst} ({self.storage_combo.currentData()})"
                + (f", starting {when.toString('ddd d MMM, HH:mm')}" if when else "") + "?\n\n"

@@ -55,10 +55,14 @@ class HyperVConnector(Connector):
             from ..trust import check_tls
 
             pin = check_tls(ep.host, ep.port)["fingerprint"]
+        if scheme == "http" and ep.transport not in ("ntlm", "kerberos"):
+            raise ValueError(f"'{ep.transport}' sign-in over plain HTTP would expose the password. Use NTLM or "
+                             "Kerberos, or set the port to 5986 (HTTPS)")
         self.session = winrm.Session(
             f"{scheme}://{ep.host}:{ep.port or 5985}/wsman",
             auth=(ep.user, self._pw),
             transport=ep.transport,
+            message_encryption="always" if scheme == "http" else "auto",
             server_cert_validation="validate" if ep.verify_ssl else "ignore",
             operation_timeout_sec=60,
             read_timeout_sec=90,

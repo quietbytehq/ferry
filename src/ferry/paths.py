@@ -25,6 +25,20 @@ def data_dir() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "ferry"
 
 
+def tighten_dirs() -> None:
+    """Folders made by older versions were world-readable: close them (called once at start)."""
+    if WINDOWS:
+        return
+    for d in (config_dir(), data_dir()):
+        try:
+            if d.is_dir():
+                d.chmod(0o700)
+                for sub in d.rglob("*"):
+                    sub.chmod(0o700 if sub.is_dir() else 0o600)
+        except OSError:
+            pass
+
+
 def reports_dir() -> Path:
     return data_dir() / "reports"
 

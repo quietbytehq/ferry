@@ -59,7 +59,9 @@ _OSTYPE_RULES = [
     (r"winnet|win2003", "w2k3"),
     (r"winxp", "wxp"),
     (r"win2000", "w2k"),
+    (r"winnt|win31|windows31|win9[58]|winme|dos", "other"),
 ]
+_MODERN = re.compile("|".join(p for p, t in _OSTYPE_RULES if t in ("win10", "win11")))
 
 
 def windows_ostype(guest_id: str) -> str:
@@ -72,7 +74,8 @@ def windows_ostype(guest_id: str) -> str:
 
 def virtio_supported(guest_id: str) -> bool:
     """Current virtio-win drivers cover Windows 10/11 and Server 2016 and newer."""
-    return windows_ostype(guest_id) in ("win10", "win11")
+    # a positive match only: an id Ferry doesn't know (windows_ostype falls back to win10 for those) is not proof
+    return bool(_MODERN.search((guest_id or "").lower()))
 
 
 @dataclass

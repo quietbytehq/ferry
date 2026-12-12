@@ -163,13 +163,21 @@ class OptimizePage(QWidget):
         name = self.src.currentData()
         if not name or not self.isVisible():
             return
-        self._ran_for = name
+        self._gen = getattr(self, "_gen", 0) + 1      # only the newest request may show its answer (audit H4)
+        gen = self._gen
         self.refresh.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.vm_table.setRowCount(0)
         self.detail.hide()
         self.banner.show_msg("info", f"Reading the settings of every VM on {name}… (read-only)")
-        workers.start(job_audit, self.endpoints[name], on_done=self._show, on_error=self._error)
+        def done(res):
+            if gen != self._gen:
+                return                                 # the user switched cluster or asked again meanwhile
+            self._ran_for = name                       # the cluster these results belong to, used by Fix this VM
+            self._show(res)
+
+        workers.start(job_audit, self.endpoints[name], on_done=done,
+                      on_error=lambda e: self._error(e) if gen == self._gen else None)
 
     def _error(self, e):
         self.refresh.setEnabled(True)
@@ -285,5 +293,5 @@ class OptimizePage(QWidget):
             xlsx.write_book(path, [("VMs", summ, SUMMARY_WIDTHS, (0,)), ("Findings", det, DETAIL_WIDTHS, (0,)),
                                    ("Hosts", host, [10, 14, 22, 8, 12], (0,))])
             self.banner.show_msg("ok", f"Saved the audit of {len(self.audits)} VMs to {path}")
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.banner.show_msg("fail", f"Could not save the file. {e}")

@@ -181,7 +181,15 @@ def _spec_from(vmx_path, vmx, files, descs, vmsd, state) -> VMSpec:
         create, extents = parse_descriptor(desc)
         if create.lower() not in ("vmfs", "monolithicflat", "twogbmaxextentflat", "vmfsthin", "vmfspreallocated", "vmfseagerzeroedthick"):
             warnings.append(f"{label}: disk type '{create}' is not supported yet (only flat VMFS disks)")
-        ext_paths = [e[2] if e[2].startswith("/") else posixpath.join(d, e[2]) for e in extents]
+        ext_paths = [posixpath.normpath(e[2] if e[2].startswith("/") else posixpath.join(d, e[2])) for e in extents]
+        home = posixpath.normpath(posixpath.dirname(rel))
+        outside = [p for p in ext_paths if posixpath.dirname(p) != home]
+        if outside:
+            # extents always sit beside their descriptor; anything else would copy another VM's or the host's files
+            warnings.append(f"{label}: the disk descriptor points outside its own folder "
+                            f"({posixpath.basename(outside[0])}); Ferry won't copy it")
+            disks.append(Disk(label, 0, None, rel, controller=bus, extra={"extents": []}))
+            continue
         if any(e[1] not in ("VMFS", "FLAT") for e in extents):
             warnings.append(f"{label}: extent type {', '.join(sorted({e[1] for e in extents}))} not supported (RDM/sparse)")
         cap = sum(e[0] for e in extents) * 512

@@ -81,7 +81,7 @@ def _cache_dir() -> Path:
 def icon_path(name: str, color: str, stroke: float = 2.0) -> str:
     """An SVG file for the stylesheet / rich text; forward slashes so Qt's url() accepts it on Windows too."""
     data = svg(name, color, stroke)
-    p = _cache_dir() / f"{name}-{hashlib.sha1(data.encode()).hexdigest()[:10]}.svg"
+    p = _cache_dir() / f"{name}-{hashlib.sha1(data.encode(), usedforsecurity=False).hexdigest()[:10]}.svg"
     if not p.exists() or p.read_text() != data:
         p.write_text(data)
     return p.as_posix()

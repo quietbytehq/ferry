@@ -20,7 +20,8 @@ def _col(i: int) -> str:
 
 def _clean(v) -> str:
     # XML 1.0 forbids most control characters; names from other systems may contain them
-    return escape("".join(ch for ch in str(v) if ch in "\t\n" or ord(ch) >= 32))
+    ok = lambda o: (o >= 32 or o in (9, 10)) and not 0xD800 <= o <= 0xDFFF and o not in (0xFFFE, 0xFFFF)  # noqa: E731
+    return escape("".join(ch for ch in str(v) if ok(ord(ch))), {'"': "&quot;"})
 
 
 def _sheet_xml(rows: list[list], widths: list[int] | None, bold_rows) -> str:
@@ -42,6 +43,12 @@ def _sheet_xml(rows: list[list], widths: list[int] | None, bold_rows) -> str:
             f'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>'
             f'{"<cols>" + cols + "</cols>" if cols else ""}<sheetData>{"".join(out)}</sheetData></worksheet>')
 
+
+
+def _sheet_name(name) -> str:
+    """Excel's rules: at most 31 characters, none of []:*?/\\ ; cut before escaping so no entity is cut in half."""
+    plain = "".join(ch for ch in str(name) if ch not in "[]:*?/\\").strip() or "Sheet"
+    return _clean(plain[:31])
 
 
 def write(path, sheet_name: str, rows: list[list], widths: list[int] | None = None, bold_rows: tuple[int, ...] = (0,)) -> None:
@@ -67,7 +74,7 @@ def write_book(path, sheets: list[tuple]) -> None:
         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
         "xl/workbook.xml": f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook {ns} '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-        + "".join(f'<sheet name="{_clean(sh[0])[:31]}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, sh in enumerate(sheets))
+        + "".join(f'<sheet name="{_sheet_name(sh[0])}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, sh in enumerate(sheets))
         + '</sheets></workbook>',
         "xl/_rels/workbook.xml.rels": '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'

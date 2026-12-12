@@ -12,4 +12,14 @@ def _no_proxy() -> None:
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 
 
+def _private_files() -> None:
+    """Reports, logs and trust files describe the infrastructure: readable by this user only. A umask covers
+    every file and folder Ferry creates, with no moment where a new file is world-readable (audit L1)."""
+    import os
+
+    if os.name != "nt":
+        os.umask(0o077)
+
+
 _no_proxy()
+_private_files()

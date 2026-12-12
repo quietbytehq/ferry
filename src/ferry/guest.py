@@ -133,6 +133,16 @@ class WindowsGuest:
         except RuntimeError:
             pass          # the connection usually drops while Windows goes down
 
+    def close(self) -> None:
+        """End the session and wipe the copy of the password the WinRM library keeps."""
+        try:
+            t = self.session.protocol.transport
+            t.close_session()
+            t.password = ""
+            self.session.protocol.password = ""
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def find_guest_ip(dst, cfg: dict) -> str | None:
     """Best effort: the IPv4 address the Proxmox node has seen for this VM's first network card (its neighbour
@@ -174,6 +184,16 @@ def auto_prepare(dst, vmid: int, login: GuestLogin, ev: Events, guest_factory=Wi
         raise RuntimeError("Start the VM first: Ferry signs in to the running Windows")
     ev.stage(f"Signing in to Windows on {login.host}")
     g = guest_factory(login)
+    try:
+        return _auto_prepare(dst, vmid, login, ev, guest_factory, g)
+    finally:
+        getattr(g, "close", lambda: None)()
+
+
+def _auto_prepare(dst, vmid, login, ev, guest_factory, g) -> str:
+    from .fixer import prepare
+    from .winopt import MARKER, drivers_installed, ferry_temp_disk
+
     who = g.check()
     ev.log(f"Signed in to {who} as {login.user} ({g.how})", "ok")
     cfg = dst.config(vmid)
@@ -190,6 +210,7 @@ def auto_prepare(dst, vmid: int, login: GuestLogin, ev: Events, guest_factory=Wi
 
         def back():
             nonlocal g
+            getattr(g, "close", lambda: None)()
             g = guest_factory(login)
             g.check()
             return True

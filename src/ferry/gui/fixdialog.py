@@ -75,9 +75,9 @@ GUIDE_AFTER = ("Check in Windows (Proxmox → the VM → Console): <b>ipconfig /
                "first can be restored in Proxmox → the VM → Backup.")
 
 
-def job_fix(ep, node, vmid, opt, events=None):
+def job_fix(ep, node, vmid, opt, expected=None, events=None):
     with _conn(ep, node) as c:
-        return apply_fixes(c, vmid, opt, events)
+        return apply_fixes(c, vmid, opt, events, expected=expected)
 
 
 class FixDialog(QDialog):
@@ -215,6 +215,8 @@ class FixDialog(QDialog):
         auto_text.setWordWrap(True)
         self.g_host = QLineEdit()
         self.g_host.setPlaceholderText("Address of the VM, e.g. 172.16.0.75")
+        self.g_host.setToolTip("When Ferry can, it fills this in from the Proxmox node's list of neighbours (the address "
+                               "last seen for this VM's network card). Check it is this VM before you sign in.")
         self.g_user = QLineEdit("Administrator")
         self.g_user.setToolTip("The built-in Administrator, or a domain administrator as DOMAIN\\name")
         self.g_pw = QLineEdit()
@@ -449,18 +451,28 @@ class FixDialog(QDialog):
             self.poll.stop()
             self.waiting_lbl.hide()
         lines = preview(self.info["cfg"], o)
-        steps = []
-        if o.backup_storage:
-            steps.append(f"Back up to {o.backup_storage} after the shutdown (stop mode)")
         running = self.info["status"] == "running"
+        steps = []
+        if lines and "nics" in o.fixes and o.keep_ip and running:
+            steps.append("Save the static IP settings inside Windows (read-only)")
         if lines and running:
-            steps.insert(0, "Shut the VM down cleanly")
+            steps.append("Shut the VM down cleanly")
+        if lines and o.backup_storage:
+            steps.append(f"Back up to {o.backup_storage} (stop mode): the restore point, taken before any change")
+        if lines:
+            steps.append("Make the configuration changes above, then check every disk and MAC address")
         if lines and (running or need):
-            steps.append("Start the VM and wait for it" + ("; restore everything if Windows doesn't come back" if need else ""))
-        if "nics" in o.fixes and o.keep_ip:
-            steps.append("Put the static IP settings back on the new network card")
+            steps.append("Start the VM and wait for it" + ("; put everything back if Windows doesn't come back" if need else ""))
+        if lines and "nics" in o.fixes and o.keep_ip:
+            steps.append("Put the static IP settings back on the new network card and check them")
+        extras = [t for t, on in (("power plan, hibernation and fast startup", o.tweaks),
+                                  ("uninstall VMware Tools", o.remove_vmware_tools),
+                                  ("Memory Integrity / VBS off", o.vbs_off)) if on]
+        if lines and extras and (running or need):
+            steps.append("Last, inside Windows: " + "; ".join(extras) + " (not undone by a rollback)")
+        order = "\n".join(f"  {n}. {t}" for n, t in enumerate(steps, 1))
         self.preview.setPlainText(("\n".join(lines) if lines else "Nothing to change.")
-                                  + ("\n\nOrder: " + " → ".join(steps) if lines and steps else ""))
+                                  + ("\n\nOrder of steps:\n" + order if lines and steps else ""))
         can = bool(lines) and (not need or drivers_ok)
         self.apply_btn.setEnabled(can and not self.busy)
 
@@ -585,6 +597,6 @@ class FixDialog(QDialog):
                 self.banner.show_msg("warn", msg + f" Log: {rep.get('log', '')}")
             self.after.show()
 
-        t = workers.start(job_fix, self.ep, self.a.node, self.a.vmid, o, with_events=True,
+        t = workers.start(job_fix, self.ep, self.a.node, self.a.vmid, o, dict(self.info["cfg"]), with_events=True,
                           on_done=done, on_error=lambda e: self._finish(False, e))
         self._wire(t)

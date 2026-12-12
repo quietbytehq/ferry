@@ -5,6 +5,11 @@ from ..config import Endpoint
 
 def connect(ep: Endpoint):
     """Return a connected connector for an endpoint."""
+    from ..config import bad_endpoint
+
+    bad = bad_endpoint(ep.host, ep.user)          # also for a hand-edited endpoints.toml
+    if bad:
+        raise ValueError(f"Connection '{ep.name}': {bad}")
     if ep.type == "vmware":
         from .vmware import VMwareConnector
         return VMwareConnector(ep)

@@ -152,6 +152,10 @@ class MainWindow(QMainWindow):
 def main():
     import os
 
+    from ..paths import tighten_dirs
+
+    tighten_dirs()          # folders from older versions were readable by other users of this computer
+
     if os.environ.get("FERRY_ASKPASS") == "1" and "FERRY_SSH_PW" in os.environ:
         # launched by ssh as its password helper (Windows build): print and exit, no window
         sys.stdout.write(os.environ["FERRY_SSH_PW"] + "\n")

@@ -41,7 +41,9 @@ class SSH:
             key_filename=str(Path(key).expanduser()) if key else None,
             passphrase=passphrase,
             password=password,
-            look_for_keys=key is None,
+            # with a key or password configured, offer nothing else: not the user's own keys, not the SSH agent
+            look_for_keys=key is None and password is None,
+            allow_agent=key is None and password is None,
             timeout=20,
         )
         # keepalives make a dead link (node reboot, network drop) fail instead of hanging forever
