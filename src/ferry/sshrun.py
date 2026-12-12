@@ -24,13 +24,14 @@ class Result:
 
 class SSH:
     def __init__(self, host: str, user: str, port: int = 22, key: str | None = None, password: str | None = None):
-        from .paths import ferry_key
+        from .paths import is_ferry_key, resolve_key
         from .trust import connect_ssh, paramiko_client
 
         # Only host keys the user approved are accepted (trust on first use); new or changed keys raise TrustError.
         self.client = paramiko_client(port)
         passphrase = None
-        if key and Path(key).expanduser().resolve() == ferry_key().resolve():
+        key = resolve_key(key)
+        if is_ferry_key(key):
             from .sshkeys import key_passphrase
 
             passphrase = key_passphrase()

@@ -130,9 +130,9 @@ class ProxmoxConnector(Connector):
     @property
     def ssh(self) -> SSH:
         if self._ssh is None:
-            from ..paths import ferry_key
+            from ..paths import ferry_key, resolve_key
 
-            key = self.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
+            key = resolve_key(self.ep.ssh_key) or (str(ferry_key()) if ferry_key().exists() else None)
             self._ssh = SSH(self._ssh_host, self.ep.ssh_user or "root", self.ep.ssh_port, key)
         return self._ssh
 

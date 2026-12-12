@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,27 @@ def known_hosts() -> Path:
 def ferry_key() -> Path:
     """Ferry's own SSH key, created by 'Set up SSH key' in the app."""
     return config_dir() / "id_ed25519"
+
+
+# A saved connection keeps the key's full path. In the Snap that path holds the revision
+# (~/snap/ferry-v2v/12/...), and after an update the app runs from the next revision's copy of the same
+# folder: the old path then names a file the app no longer treats as its own key, so the passphrase
+# from the keyring was not used ("Private key file is encrypted").
+_SNAP_KEY = re.compile(r"[/\\]snap[/\\]ferry-v2v[/\\][^/\\]+[/\\]\.config[/\\]ferry[/\\]id_ed25519$")
+
+
+def is_ferry_key(key: str | None) -> bool:
+    if not key:
+        return False
+    p = os.path.abspath(os.path.expanduser(key))
+    return p == os.path.abspath(str(ferry_key())) or bool(_SNAP_KEY.search(p))
+
+
+def resolve_key(key: str | None) -> str | None:
+    """The key file to use: Ferry's own key at its current place, or the user's key unchanged."""
+    if is_ferry_key(key):
+        return str(ferry_key())
+    return key
 
 
 def popen_kwargs() -> dict:

@@ -704,3 +704,18 @@ def test_staged_driver_without_a_virtio_disk_is_not_enough(tmp_path, monkeypatch
     assert winopt.drivers_installed(pve, 134, boot_disk=False)[0] is True     # a network-only fix is fine
     info = fixer.inspect(pve, 134)
     assert info["drivers"] is False and info["drivers_detail"].startswith("The VirtIO SCSI driver is installed")
+
+
+def test_ferry_key_saved_by_an_older_snap_revision_is_still_ferrys(monkeypatch, tmp_path):
+    """After the Snap update (revision 12 to 13) the saved connection still named .../ferry-v2v/12/...:
+    Ferry didn't recognise its own key, sent no passphrase, and SSH failed with 'Private key file is encrypted'."""
+    from ferry import paths
+
+    cur = tmp_path / "snap" / "ferry-v2v" / "13" / ".config" / "ferry"
+    cur.mkdir(parents=True)
+    monkeypatch.setattr(paths, "config_dir", lambda: cur)
+    old = "/home/faisal/snap/ferry-v2v/12/.config/ferry/id_ed25519"
+    assert paths.is_ferry_key(old)
+    assert paths.resolve_key(old) == str(cur / "id_ed25519")
+    assert paths.resolve_key("~/.ssh/id_rsa") == "~/.ssh/id_rsa"          # the user's own key: untouched
+    assert not paths.is_ferry_key("/home/faisal/.ssh/id_ed25519")

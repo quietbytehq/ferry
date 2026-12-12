@@ -36,7 +36,7 @@ from .winopt import WinProfile, describe as win_describe, disk_opts, prepare_vir
 THIN_TYPES = {"lvmthin", "zfspool", "rbd", "dir", "nfs", "cifs"}
 # storages whose new volumes read as zeros: Ferry streams raw disks straight into them, no staging copy
 STREAM_TYPES = {"lvmthin", "zfspool"}
-from .paths import ferry_key, popen_kwargs, reports_dir
+from .paths import ferry_key, popen_kwargs, reports_dir, resolve_key
 
 REPORT_DIR = reports_dir()
 OLD_GUEST = re.compile(r"win(95|98|nt|2000|xp|net|vista|longhorn)|rhel[2-5]\b|rhel[2-5]_|sles(9|10)|other24|redhat|mandrake|turbolinux|suse\b", re.I)
@@ -332,7 +332,7 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
     if src.platform != "vmware":
         from .sshhelper import AskpassEnv, node_ssh_args
 
-        key = dst.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
+        key = resolve_key(dst.ep.ssh_key) or (str(ferry_key()) if ferry_key().exists() else None)
         args, passphrase = node_ssh_args(dst.ssh_host, dst.ep.ssh_user or "root", dst.ep.ssh_port, key)
         ap = AskpassEnv(passphrase)
         try:
@@ -657,7 +657,7 @@ def _node_pull(src, dst, url: str, target: str, size: int, label: str, ev: Event
 
 
 def _relay_to_node(src, dst, disk, target: str, label: str, ev: Events, sparse: bool = True) -> str:
-    key = dst.ep.ssh_key or (str(ferry_key()) if ferry_key().exists() else None)
+    key = resolve_key(dst.ep.ssh_key) or (str(ferry_key()) if ferry_key().exists() else None)
     sink = SSHFileSink(dst.ssh_host, dst.ep.ssh_user or "root", target, key, dst.ep.ssh_port, sparse=sparse)
     try:
         with src.open_stream(disk) as stream:

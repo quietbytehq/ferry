@@ -12,7 +12,7 @@ import stat
 import sys
 import tempfile
 
-from .paths import WINDOWS, ferry_key, known_hosts, ssh_binary
+from .paths import WINDOWS, is_ferry_key, known_hosts, resolve_key, ssh_binary
 
 
 def write_askpass(folder: str) -> str:
@@ -61,9 +61,10 @@ def node_ssh_args(host: str, user: str, port: int, key: str | None) -> tuple[lis
             "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
             "-o", "KbdInteractiveAuthentication=no", "-p", str(port)]
     passphrase = None
+    key = resolve_key(key)
     if key:
         args += ["-o", "IdentitiesOnly=yes", "-i", os.path.expanduser(key)]
-        if os.path.abspath(os.path.expanduser(key)) == os.path.abspath(str(ferry_key())):
+        if is_ferry_key(key):
             from .sshkeys import key_passphrase
 
             passphrase = key_passphrase()
