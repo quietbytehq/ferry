@@ -256,19 +256,32 @@ NOT_ACTIVE = ("The VirtIO SCSI driver is installed but Windows hasn't set it up 
               "Windows then sets the driver up by itself within a minute")
 
 
-def drivers_installed(dst, vmid: int, boot_disk: bool = True) -> tuple[bool, str]:
+def driver_facts(dst, vmid: int) -> dict:
+    """What Windows has, read through the guest agent: {"vioscsi": bool, "netkvm": bool, "start": int}."""
     from .netkeep import ps_command
 
     out = dst.agent_exec(vmid, ps_command(DRIVER_CHECK_PS), timeout=120)
     m = re.search(r"FERRYDRV vioscsi_inf=(\w+) netkvm_inf=(\w+) vioscsi_start=(-?\d+)", out or "")
     if not m:
         raise RuntimeError("no answer from the driver check inside Windows")
-    missing = [d for d, ok in (("vioscsi", m.group(1)), ("netkvm", m.group(2))) if ok.lower() != "true"]
+    return {"vioscsi": m.group(1).lower() == "true", "netkvm": m.group(2).lower() == "true", "start": int(m.group(3))}
+
+
+def drivers_verdict(facts: dict, boot_disk: bool = True, net: bool = True) -> tuple[bool, str]:
+    """Proof for the chosen changes only: a network-only change doesn't need the disk driver, and the other way
+    round (audit L11)."""
+    need = (["vioscsi"] if boot_disk else []) + (["netkvm"] if net else [])
+    missing = [d for d in need if not facts.get(d)]
     if missing:
         return False, f"missing driver(s): {', '.join(missing)}"
-    if boot_disk and int(m.group(3)) != 0:
+    if boot_disk and int(facts.get("start", -1)) != 0:
         return False, NOT_ACTIVE
-    return True, "vioscsi (boot-start) and netkvm drivers present"
+    found = (["vioscsi (boot-start)"] if boot_disk else []) + (["netkvm"] if net else [])
+    return True, f"{' and '.join(found)} driver{'s' if len(found) != 1 else ''} present"
+
+
+def drivers_installed(dst, vmid: int, boot_disk: bool = True, net: bool = True) -> tuple[bool, str]:
+    return drivers_verdict(driver_facts(dst, vmid), boot_disk, net)
 
 
 HIGH_PERF = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"

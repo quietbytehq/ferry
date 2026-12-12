@@ -15,7 +15,7 @@ from .. import config as cfg
 from ..connectors import connect
 from ..legal import DISCLAIMER
 from ..migrate import Options, plan, run
-from ..preflight import FAIL, OK, WARN, Check, PreflightResult
+from ..preflight import FAIL, OK, WARN, Check, PreflightResult, identity_checks
 from ..models import OSFamily, VMSpec, human
 from ..winopt import WinProfile, virtio_supported, windows_ostype
 from . import workers
@@ -103,11 +103,14 @@ class MigratePage(QWidget):
         self.batch_ok: list[str] = []          # names that passed the checks
         self.queue: list[str] = []             # still to run
         self.results: list[tuple] = []         # (name, result, detail)
+        self._run_skipped: list[str] = []      # left out at the checks in the batch that is running
         self._in_batch = False
         self._stop_batch = False
         self._wait_until = None
         self._speed = None
         self._current = ""
+        self._gens: dict[str, int] = {}        # newest request per kind; older answers are dropped (audit H4)
+        self._skipped: list[str] = []          # chosen VMs that failed the checks, for the batch summary
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._tick_wait)
@@ -140,6 +143,12 @@ class MigratePage(QWidget):
         lay.addWidget(self.stack, 1)
         lay.addLayout(nav)
         self._goto(0)
+
+    def _ticket(self, kind: str):
+        """A check for 'is this still the newest request of its kind?'. An answer that arrives after the user
+        chose another source, destination or VM must not be shown or acted on."""
+        self._gens[kind] = n = self._gens.get(kind, 0) + 1
+        return lambda: self._gens.get(kind) == n
 
     # ============================ step 1: choose VM ============================
     def _build_choose(self):
@@ -235,7 +244,11 @@ class MigratePage(QWidget):
         self.vms = []
         self.choose_banner.show_msg("info", f"Reading the VM list from {name}…")
         self.refresh_btn.setEnabled(False)
-        workers.start(job_list_vms, self.endpoints[name], on_done=self._show_vms, on_error=self._vms_error)
+        cur = self._ticket("vms")
+        self._ticket("checks")                 # checks of a VM from the previous list no longer count
+        self.checks_passed = False
+        workers.start(job_list_vms, self.endpoints[name], on_done=lambda vms: cur() and self._show_vms(vms),
+                      on_error=lambda e: cur() and self._vms_error(e))
 
     def _vms_error(self, e):
         self.refresh_btn.setEnabled(True)
@@ -247,9 +260,13 @@ class MigratePage(QWidget):
         self.choose_banner.hide()
         t = self.vm_table
         t.setRowCount(0)
+        from collections import Counter
+
+        names = Counter(v.name for v in self.vms)
         for i, vm in enumerate(self.vms):
             t.insertRow(i)
-            notes = "; ".join((["has snapshots"] if vm.has_snapshots else []) + vm.warnings)
+            notes = "; ".join((["name used by more than one VM: rename one first"] if names[vm.name] > 1 else [])
+                              + (["has snapshots"] if vm.has_snapshots else []) + vm.warnings)
             vals = [cell(vm.name, data=i, bold=True), badge("running" if vm.power_state == "on" else ("off" if vm.power_state == "off" else vm.power_state),
                           "ok" if vm.power_state == "on" else "muted"), cell(vm.cpus),
                     cell(human(vm.memory_mb * 1024**2)), cell(vm.firmware.value.upper()), cell(len(vm.disks)),
@@ -544,8 +561,11 @@ class MigratePage(QWidget):
         else:
             self.dest_banner.show_msg("info", f"Reading nodes, storage and networks from {name}…")
         self._update_nav()
-        workers.start(job_dest_info, ep, node, on_done=self._show_dest,
-                      on_error=lambda e: self.dest_banner.show_msg("fail", f"Could not read the destination. {e}"))
+        cur = self._ticket("dest")
+        self._ticket("checks")
+        self.checks_passed = False
+        workers.start(job_dest_info, ep, node, on_done=lambda res: cur() and self._show_dest(res),
+                      on_error=lambda e: cur() and self.dest_banner.show_msg("fail", f"Could not read the destination. {e}"))
 
     def _show_dest(self, res):
         t, pools, bridges, nodes, node = res
@@ -660,17 +680,31 @@ class MigratePage(QWidget):
     def _run_checks(self):
         self.checks_passed = False
         self.batch_ok = []
+        self._skipped = []
         self.check_table.setRowCount(0)
         self.recheck.setEnabled(False)
         self._update_nav()
+        cur = self._ticket("checks")
+        opt = self._options()
+        # a name that two source VMs share can't be migrated; clones that would keep one MAC get a warning
+        twice, self._id_checks = identity_checks(self.batch, self.vms, opt.keep_mac)
+        names = [v.name for v in self.batch if v.name not in twice]
+        if not names:
+            self.recheck.setEnabled(True)
+            fill_checks(self.check_table, self._id_checks)
+            self.check_banner.show_msg("fail", "Two VMs on the source share this name, so Ferry can't tell which one "
+                                               "you mean. Rename one on the source, then refresh the list.")
+            return
+        src, dst = self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()]
+        err = lambda e: cur() and self._checks_error(e)  # noqa: E731
         if self._is_batch():
-            self.check_banner.show_msg("info", f"Checking {len(self.batch)} VMs: source, destination space, staging space and tools…")
-            workers.start(job_plan_batch, self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()],
-                          [v.name for v in self.batch], self._options(), on_done=self._batch_checks_done, on_error=self._checks_error)
+            self.check_banner.show_msg("info", f"Checking {len(names)} VMs: source, destination space, staging space and tools…")
+            workers.start(job_plan_batch, src, dst, names, opt,
+                          on_done=lambda res: cur() and self._batch_checks_done(res), on_error=err)
             return
         self.check_banner.show_msg("info", "Checking the source VM, destination space, staging space and tools…")
-        workers.start(job_plan, self.endpoints[self.src_combo.currentData()], self.endpoints[self.dst_combo.currentData()],
-                      self.spec.name, self._options(), on_done=self._checks_done, on_error=self._checks_error)
+        workers.start(job_plan, src, dst, self.spec.name, opt, on_done=lambda res: cur() and self._checks_done(res),
+                      on_error=err)
 
     def _checks_error(self, e):
         self.recheck.setEnabled(True)
@@ -702,13 +736,15 @@ class MigratePage(QWidget):
             else:
                 rows.append(Check(name, FAIL, f"skipped: {len(fails)} check(s) failed"))
             rows += [Check("      " + c.name, c.status, c.detail) for c in fails + warns]
+        self._skipped = [v.name for v in self.batch if v.name not in self.batch_ok]
+        rows = list(getattr(self, "_id_checks", [])) + rows
         if free is not None and need > free and len(self.batch_ok) > 1:
             rows.insert(0, Check("Space for the whole batch", WARN,
                                  f"the ready VMs need up to {human(need)} together, {self.storage_combo.currentData()} has "
                                  f"{human(free)} free: each VM is checked again before it starts, later ones may be skipped"))
         fill_checks(self.check_table, rows)
         self.checks_passed = bool(self.batch_ok)
-        n, ok = len(results), len(self.batch_ok)
+        n, ok = len(self.batch), len(self.batch_ok)
         if ok == n:
             self.check_banner.show_msg("ok", f"All {n} VMs passed the checks. Ready to migrate.")
         elif ok:
@@ -792,6 +828,7 @@ class MigratePage(QWidget):
             return False
         self._run_src, self._run_dst, self._run_opt = self.endpoints[self.src_combo.currentData()], self.endpoints[dst], self._options()
         self.queue, self.results = names, []
+        self._run_skipped = list(self._skipped) if len(names) > 1 else []
         self._in_batch, self._stop_batch = len(names) > 1, False
         self.running = True
         self.log.clear()
@@ -895,7 +932,10 @@ class MigratePage(QWidget):
             skipped = [n for n, r, _ in self.results if r == "not started"]
             self.stage_lbl.setText("Batch finished")
             self.result_table.hide()
-            text = f"{len(ok)} of {len(self.results)} VMs migrated and verified."
+            chosen = len(self.results) + len(self._run_skipped)
+            text = f"{len(ok)} of {chosen} VMs migrated and verified."
+            if self._run_skipped:
+                text += f" Left out at the checks: {', '.join(self._run_skipped)}."
             if nobt:
                 text += f" Copied but the boot test failed: {', '.join(nobt)}."
             if bad:
@@ -903,7 +943,7 @@ class MigratePage(QWidget):
             if skipped:
                 text += f" Not started: {', '.join(skipped)}."
             text += " Details for each VM are on the History page."
-            self.run_banner.show_msg("ok" if len(ok) == len(self.results) else ("warn" if ok else "fail"), text)
+            self.run_banner.show_msg("ok" if len(ok) == chosen else ("warn" if ok else "fail"), text)
             self._log(f"Batch finished: {len(ok)} migrated, {len(bad)} failed, {len(skipped)} not started", "ok" if not bad else "warn")
         self._in_batch = False
         self.finished.emit()
@@ -1064,6 +1104,9 @@ class MigratePage(QWidget):
     def _goto(self, idx):
         self.stack.setCurrentIndex(idx)
         self.steps.set(idx)
+        if idx < 2:
+            self._ticket("checks")
+            self.checks_passed = False
         if idx == 1 and self.spec:
             self.new_name.setEnabled(not self._is_batch())
             self.new_name.setToolTip("In a batch every VM keeps its own name." if self._is_batch() else "")

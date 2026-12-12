@@ -35,7 +35,7 @@ def test_ide_disks_e1000_and_oversized_multisocket(audited):
 def test_missing_cpu_type_is_kvm64(audited):
     by, _, _ = audited
     assert status(by[119], "CPU type") == BAD                       # Windows, cpu not set
-    assert status(by[101], "CPU type") == BAD and by[101].fixes == ["cpu", "sockets", "numa"]   # Linux: safe fixes only
+    assert status(by[101], "CPU type") == BAD and by[101].fixes == ["agent", "cpu", "sockets", "numa"]   # Linux: VirtIO disks here already
 
 
 def test_host_cpu_on_mixed_cluster_and_viommu(audited):

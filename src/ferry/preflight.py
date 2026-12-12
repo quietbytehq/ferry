@@ -109,3 +109,28 @@ class PreflightResult:
 
     def add(self, *checks: Check) -> None:
         self.checks.extend(checks)
+
+
+def identity_checks(selected: list[VMSpec], inventory: list[VMSpec], keep_mac: bool) -> tuple[set[str], list[Check]]:
+    """Ferry finds a source VM by its name, so a name that two VMs share can't be migrated safely (audit M11).
+    Returns (names to leave out, checks to show). Also warns when two chosen VMs would keep the same MAC address."""
+    from collections import Counter
+
+    count = Counter(v.name for v in inventory)
+    twice = {v.name for v in selected if count[v.name] > 1}
+    checks = [Check(n, FAIL, f"{count[n]} VMs on the source are called '{n}'. Ferry finds a VM by its name and can't "
+                             "tell them apart: rename one on the source, refresh the list, then try again")
+              for n in sorted(twice)]
+    if keep_mac:
+        owners: dict[str, list[str]] = {}
+        for v in selected:
+            for n in v.nics:
+                if n.mac:
+                    owners.setdefault(n.mac.lower(), []).append(v.name)
+        for mac, names in sorted(owners.items()):
+            if len(set(names)) > 1:
+                checks.append(Check("Same MAC address in two VMs", WARN,
+                                    f"{mac} is used by {', '.join(sorted(set(names)))} (clones?). With 'Keep the same "
+                                    "MAC addresses' on they clash when both run on one network: migrate one of them, "
+                                    "or untick that option"))
+    return twice, checks

@@ -28,6 +28,8 @@ FIXES = {
     "nics": ("Network cards to VirtIO with multiqueue (same MAC address)", True),
     "agent": ("Turn on the QEMU guest agent", True),
     "tempdisk": ("Remove Ferry's temporary VirtIO disk", True),
+    "cache": ("Disk cache 'unsafe' back to the safe default (none)", True),
+    "discard": ("Turn on discard, so freed space goes back to thin storage", True),
     "cpu": ("CPU type x86-64-v2-AES", False),
     "sockets": ("One socket with the same number of cores", False),
     "numa": ("or: turn on NUMA and keep the sockets", False),
@@ -75,6 +77,14 @@ def _opts(val: str) -> tuple[str, dict]:
 
 def _size(kv: dict) -> str:
     return kv.get("size", "?")
+
+
+def _file_format(vol: str) -> str:
+    """'qcow2' / 'raw' / 'vmdk' from the volume's file name; '' for block volumes. The storage name is not part of
+    the file name, so a storage called 'my.store' is not read as a format."""
+    name = str(vol).partition(":")[2].rsplit("/", 1)[-1]
+    ext = name.rsplit(".", 1)[-1] if "." in name else ""
+    return ext if ext in ("qcow2", "raw", "vmdk") else ""
 
 
 def disks(cfg: dict) -> list[tuple[str, str, dict]]:
@@ -132,7 +142,7 @@ def audit_vm(node: str, vmid: int, state: str, cfg: dict, node_threads: int, mix
     scsihw = str(cfg.get("scsihw", "lsi") or "lsi")
     for slot, vol, kv in ds:
         bus = re.match(r"[a-z]+", slot).group(0)
-        where = f"{bus.upper()}, {_size(kv)}, {vol.split(':')[0]}" + (f" {vol.rsplit('.', 1)[-1]}" if "." in vol.rsplit("/", 1)[-1] else "")
+        where = f"{bus.upper()}, {_size(kv)}, {vol.split(':')[0]}" + (f" {_file_format(vol)}" if _file_format(vol) else "")
         if bus == "virtio":
             F(Finding(f"Disk {slot}", OK, where, "VirtIO block: fast"))
         elif bus == "scsi" and scsihw.startswith("virtio-scsi"):
@@ -193,7 +203,7 @@ def audit_vm(node: str, vmid: int, state: str, cfg: dict, node_threads: int, mix
     lay = f"{sockets} socket(s) × {cores} cores = {vcpus} vCPU, host has {node_threads} threads"
     if node_threads and vcpus > node_threads:
         F(Finding("vCPUs", BAD, lay, "more vCPUs than the host has threads: the VM waits on itself. Lower the count"))
-    elif node_threads and vcpus * 4 >= node_threads * 3:
+    elif node_threads and vcpus >= 4 and vcpus * 4 >= node_threads * 3:
         F(Finding("vCPUs", WARN, lay, "close to every host thread: the VM competes with the host and the other VMs. "
                                       "Give it fewer vCPUs unless it really uses them"))
     else:
@@ -262,25 +272,31 @@ def recommended_fixes(a: VMAudit, cfg: dict) -> list[str]:
         return []
     out = []
     st = {f.setting: f.status for f in a.findings}
-    if a.os == "Linux":   # Linux has VirtIO built in; only the settings that need no guest changes
-        if st.get("CPU type") in (WARN, BAD):
-            out.append("cpu")
-        if st.get("Sockets / NUMA") == WARN:
-            out += ["sockets", "numa"]
-        return out
-    if any(s.startswith("Disk ") and " " not in s[5:] and v in (WARN, BAD) for s, v in st.items()):
+    main = {s[5:]: v for s, v in st.items() if s.startswith("Disk ") and " " not in s[5:]}   # slot -> status
+    virtio = a.ostype != "l24"               # a 2.4 kernel has no VirtIO drivers: its disks and cards stay
+    if virtio and any(v in (WARN, BAD) for v in main.values()):
         out.append("disks")
-    if any(s.startswith("Network ") and v in (WARN, BAD) for s, v in st.items()):
+    if virtio and any(s.startswith("Network ") and v in (WARN, BAD) for s, v in st.items()):
         out.append("nics")
-    if st.get("Guest agent") in (WARN, INFO):
+    if st.get("Guest agent") in (WARN, INFO) and not _agent_on(cfg):
         out.append("agent")
     if st.get("Temporary disk"):
         out.append("tempdisk")
+    if any(s.endswith(" cache") and v == BAD for s, v in st.items()):
+        out.append("cache")
+    # discard on the disks the 'disks' fix doesn't move (it turns discard on for the ones it moves)
+    if any(s.endswith(" discard") and v == WARN and not re.match(r"(ide|sata)\d", s[5:]) for s, v in st.items()):
+        out.append("discard")
     if st.get("CPU type") in (WARN, BAD):
         out.append("cpu")
     if st.get("Sockets / NUMA") == WARN:
         out += ["sockets", "numa"]
     return out
+
+
+def _agent_on(cfg: dict) -> bool:
+    a = str(cfg.get("agent", "0") or "0")
+    return a.startswith("1") or "enabled=1" in a
 
 
 def node_load(vms: list[dict], threads: dict[str, int]) -> dict[str, tuple[int, int]]:

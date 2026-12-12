@@ -30,7 +30,7 @@ foreach ($a in Get-NetAdapter | Where-Object { $_.MacAddress -and $_.Status -ne 
   $dns4 = (Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4).ServerAddresses
   $dns6 = (Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv6).ServerAddresses
   $cat = (Get-NetConnectionProfile -InterfaceIndex $i).NetworkCategory
-  $out += @{ mac = $a.MacAddress; alias = $a.Name; dhcp = [string]$ip4.Dhcp; addresses = $addr; gateways = @($gw);
+  $out += @{ mac = $a.MacAddress; alias = $a.Name; pnp = [string]$a.PnPDeviceID; dhcp = [string]$ip4.Dhcp; addresses = $addr; gateways = @($gw);
              dns4 = @($dns4); dns6 = @($dns6); category = [string]$cat }
 }
 'FERRYNET=' + (ConvertTo-Json -InputObject @($out) -Depth 5 -Compress)
@@ -40,37 +40,50 @@ REAPPLY_PS = r"""
 $ErrorActionPreference = 'Continue'
 $d = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__DATA__')))
 $res = @()
+# only the leftovers of the cards whose settings were saved; other hidden devices are not Ferry's to remove
+$old = @(@($d) | ForEach-Object { $_.pnp } | Where-Object { $_ })
 foreach ($g in @(Get-PnpDevice -Class Net -Status Unknown -ErrorAction SilentlyContinue)) {
+  if ($old.Count -gt 0 -and $old -notcontains $g.InstanceId) { continue }
   & pnputil.exe /remove-device $g.InstanceId *> $null
   if ($LASTEXITCODE -eq 0) { $res += "GHOST_REMOVED $($g.FriendlyName)" } else { $res += "GHOST_KEPT $($g.FriendlyName)" }
 }
 function Mask([int]$p) { $b = ('1' * $p).PadRight(32, '0'); (0..3 | ForEach-Object { [Convert]::ToInt32($b.Substring($_ * 8, 8), 2) }) -join '.' }
 foreach ($s in @($d)) {
-  if ($s.dhcp -eq 'Enabled') { $res += "DHCP $($s.mac)"; continue }
+  # IPv4 on DHCP with fixed IPv6 addresses: IPv4 is left alone, only the IPv6 addresses are put back
+  $v6only = ($s.dhcp -eq 'Enabled')
+  if ($v6only -and @($s.addresses | Where-Object { $_.family -eq 'IPv6' }).Count -eq 0) { $res += "DHCP $($s.mac)"; continue }
   $a = Get-NetAdapter | Where-Object { $_.MacAddress -eq $s.mac } | Select-Object -First 1
   if (-not $a) { $res += "NOTFOUND $($s.mac)"; continue }
   $i = $a.ifIndex
   $list = (@($s.addresses) | ForEach-Object { "$($_.ip)/$($_.prefix)" }) -join ','
   $done = $false
   try {
-    Set-NetIPInterface -InterfaceIndex $i -Dhcp Disabled -ErrorAction Stop
-    Get-NetIPAddress -InterfaceIndex $i -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -ne 'WellKnown' } |
-      Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -Confirm:$false -ErrorAction SilentlyContinue
+    if ($v6only) {
+      Get-NetIPAddress -InterfaceIndex $i -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -eq 'Manual' } |
+        Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+    } else {
+      Set-NetIPInterface -InterfaceIndex $i -Dhcp Disabled -ErrorAction Stop
+      Get-NetIPAddress -InterfaceIndex $i -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -ne 'WellKnown' } |
+        Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+      Remove-NetRoute -InterfaceIndex $i -DestinationPrefix '0.0.0.0/0' -Confirm:$false -ErrorAction SilentlyContinue
+    }
     $gw4 = @($s.gateways | Where-Object { $_ -match '^\d+\.' })[0]
     $gw6 = @($s.gateways | Where-Object { $_ -match ':' -and $_ -ne '::' })[0]
     foreach ($x in @($s.addresses)) {
+      if ($v6only -and $x.family -ne 'IPv6') { continue }
       $p = @{ InterfaceIndex = $i; IPAddress = $x.ip; PrefixLength = [int]$x.prefix; ErrorAction = 'Stop' }
       if ($x.family -eq 'IPv4' -and $gw4) { $p.DefaultGateway = $gw4; $gw4 = $null }
       if ($x.family -eq 'IPv6' -and $gw6) { $p.DefaultGateway = $gw6; $gw6 = $null }
       New-NetIPAddress @p | Out-Null
     }
     $dns = @($s.dns4) + @($s.dns6) | Where-Object { $_ }
+    if ($v6only) { $dns = @($s.dns6) | Where-Object { $_ } }
     if ($dns) { Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses $dns -ErrorAction Stop }
     $res += "OK $($s.mac) $list"
     $done = $true
   } catch { $why = $_.Exception.Message }
-  if (-not $done) {
+  if (-not $done -and $v6only) { $res += "FAIL $($s.mac) $why" }
+  if (-not $done -and -not $v6only) {
     # a card without link (cable unplugged, 'Disconnect' ticked) can refuse the cmdlets: netsh writes the stored settings
     $v4 = @($s.addresses | Where-Object { $_.family -eq 'IPv4' })
     $ok = $v4.Count -gt 0
@@ -95,7 +108,7 @@ foreach ($s in @($d)) {
     }
     if ($ok) { $res += "OK $($s.mac) $list (netsh)"; $done = $true } else { $res += "FAIL $($s.mac) $why" }
   }
-  if ($done -and @($s.addresses | Where-Object { $_.family -eq 'IPv4' }).Count -gt 0) {
+  if ($done -and -not $v6only -and @($s.addresses | Where-Object { $_.family -eq 'IPv4' }).Count -gt 0) {
     # what Windows uses at the next boot or link-up: the interface's registry key. On a card without link netsh can
     # store the address yet leave DHCP on, so switch it off there and check the result
     $key = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($a.InterfaceGuid)"
@@ -143,7 +156,7 @@ def missing_settings(saved: list[dict], verify_out: str) -> list[str]:
     bad = []
     for s in static_adapters(saved):
         want = [a["ip"] for a in s["addresses"] if a.get("family") == "IPv4"]
-        if not want:
+        if not want or s.get("dhcp") == "Enabled":      # IPv4 by DHCP: nothing fixed to look for in the registry
             continue
         cur = now.get(_mac(s["mac"]))
         ips = cur.get("ips") if cur else []
@@ -185,6 +198,7 @@ def parse_capture(out: str) -> list[dict]:
         out_list.append({
             "mac": "-".join(mac[i:i + 2] for i in range(0, 12, 2)),
             "alias": str(a.get("alias") or ""),
+            "pnp": str(a.get("pnp") or ""),
             "dhcp": str(a.get("dhcp") or ""),
             "addresses": [{"ip": str(x["ip"]), "prefix": int(x.get("prefix") or 0), "family": str(x.get("family") or "")}
                           for x in addrs],
@@ -196,8 +210,13 @@ def parse_capture(out: str) -> list[dict]:
     return out_list
 
 
+def _v6_fixed(a: dict) -> bool:
+    return any(x.get("family") == "IPv6" for x in a.get("addresses") or [])
+
+
 def static_adapters(saved: list[dict]) -> list[dict]:
-    return [a for a in saved if a.get("dhcp") != "Enabled" and a.get("addresses")]
+    """Adapters with settings to put back: IPv4 not on DHCP, or fixed IPv6 addresses beside an IPv4 on DHCP."""
+    return [a for a in saved if a.get("addresses") and (a.get("dhcp") != "Enabled" or _v6_fixed(a))]
 
 
 def reapply_script(saved: list[dict]) -> str:
@@ -224,10 +243,12 @@ def describe(saved: list[dict]) -> str:
     """Human summary, also what the user types in by hand if the reapply fails."""
     parts = []
     for a in saved:
-        if a.get("dhcp") == "Enabled" or not a.get("addresses"):
+        if not a.get("addresses") or (a.get("dhcp") == "Enabled" and not _v6_fixed(a)):
             parts.append(f"{a['alias'] or a['mac']}: DHCP")
             continue
-        ips = ", ".join(f"{x['ip']}/{x['prefix']}" for x in a["addresses"])
+        v6only = a.get("dhcp") == "Enabled"
+        ips = ("IPv4 by DHCP, " if v6only else "") + ", ".join(
+            f"{x['ip']}/{x['prefix']}" for x in a["addresses"] if not v6only or x.get("family") == "IPv6")
         gw = ", ".join(a.get("gateways") or []) or "none"
         dns = ", ".join((a.get("dns4") or []) + (a.get("dns6") or [])) or "none"
         parts.append(f"{a['alias'] or a['mac']} ({a['mac']}): {ips}, gateway {gw}, DNS {dns}")
