@@ -6,8 +6,8 @@ import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ..audit import FIXES, VMAudit
@@ -24,9 +24,21 @@ def _conn(ep, node):
     return c
 
 
-def job_inspect(ep, node, vmid):
+def job_inspect(ep, node, vmid, want_ip=False):
     with _conn(ep, node) as c:
-        return inspect(c, vmid)
+        return inspect(c, vmid, want_ip)
+
+
+def job_auto(ep, node, vmid, host, user, password, events=None):
+    """Step 1 without the console, using the guest's administrator sign-in for this run only."""
+    from ..guest import GuestLogin, auto_prepare
+
+    login = GuestLogin(host, user, password)
+    try:
+        with _conn(ep, node) as c:
+            return auto_prepare(c, vmid, login, events)
+    finally:
+        login.forget()
 
 
 def job_prepare(ep, node, vmid, restart, events=None):
@@ -190,8 +202,44 @@ class FixDialog(QDialog):
         prow = QHBoxLayout()
         prow.addWidget(self.prep_btn)
         prow.addStretch()
+        # hands-free: Ferry signs in to Windows itself and does step 1
+        self.auto_box = QWidget()
+        al = QVBoxLayout(self.auto_box)
+        al.setContentsMargins(0, 0, 0, 8)
+        al.setSpacing(6)
+        auto_text = QLabel(
+            "<b>Let Ferry do this step.</b> Give the Windows administrator sign-in and Ferry attaches the CD, restarts "
+            "Windows, installs the VirtIO tools and waits until the drivers are ready. The password is used for this "
+            "step only: it stays in memory, is never saved or logged, and is forgotten when the step ends.")
+        auto_text.setTextFormat(Qt.RichText)
+        auto_text.setWordWrap(True)
+        self.g_host = QLineEdit()
+        self.g_host.setPlaceholderText("Address of the VM, e.g. 172.16.0.75")
+        self.g_user = QLineEdit("Administrator")
+        self.g_user.setToolTip("The built-in Administrator, or a domain administrator as DOMAIN\\name")
+        self.g_pw = QLineEdit()
+        self.g_pw.setEchoMode(QLineEdit.Password)
+        self.g_pw.setPlaceholderText("Password (not saved)")
+        self.auto_btn = set_icon(QPushButton("Install the drivers for me…"), "zap")
+        self.auto_btn.setObjectName("primary")
+        self.auto_btn.clicked.connect(self._auto)
+        for w in (self.g_host, self.g_user, self.g_pw):
+            w.textChanged.connect(self._auto_ready)
+        grow = QHBoxLayout()
+        grow.addWidget(self.g_host, 3)
+        grow.addWidget(self.g_user, 2)
+        grow.addWidget(self.g_pw, 2)
+        arow = QHBoxLayout()
+        arow.addWidget(self.auto_btn)
+        arow.addStretch()
+        al.addWidget(auto_text)
+        al.addLayout(grow)
+        al.addLayout(arow)
+        self.manual_head = subhead("Or do it by hand")
         dl.addWidget(subhead("Step 1: VirtIO drivers"))
         dl.addWidget(self.drv_text)
+        dl.addWidget(self.auto_box)
+        dl.addWidget(self.manual_head)
         dl.addWidget(self.guide)
         dl.addWidget(self.restart)
         dl.addLayout(prow)
@@ -274,7 +322,7 @@ class FixDialog(QDialog):
         lay.addWidget(self.run_view, 1)
         lay.addLayout(bottom)
         self.drv_box.hide()
-        workers.start(job_inspect, ep, a.node, a.vmid, on_done=self._inspected, on_error=self._inspect_err)
+        workers.start(job_inspect, ep, a.node, a.vmid, True, on_done=self._inspected, on_error=self._inspect_err)
 
     # ---------------------------------------------------------------- state
     def reject(self):
@@ -282,6 +330,7 @@ class FixDialog(QDialog):
             QMessageBox.information(self, "Still working", "Ferry is changing the VM. Wait until it has finished.")
             return
         self.poll.stop()
+        self.g_pw.clear()
         super().reject()
 
     def _poll(self):
@@ -308,6 +357,8 @@ class FixDialog(QDialog):
 
     def _inspected(self, info):
         self.info = info
+        if info.get("guest_ip") and not self.g_host.text():
+            self.g_host.setText(info["guest_ip"])        # found in the node's neighbour table; the user can correct it
         bits = [info["status"]]
         bits.append("guest agent answers" if info["agent"] else "guest agent doesn't answer")
         if info["drivers"] is not None:
@@ -377,6 +428,10 @@ class FixDialog(QDialog):
                     "virtio-win-guest-tools.exe from the CD inside Windows.")
             self.prep_btn.setText("Restart the VM…" if waiting else "Attach the drivers…")
             self.prep_btn.setVisible(waiting or reattach or not self.info["prepared"])
+            hands_free = self.info["status"] == "running" and not reattach
+            self.auto_box.setVisible(hands_free)
+            self.manual_head.setVisible(hands_free)
+            self._auto_ready()
             self.restart.setVisible(not self.info["prepared"] and self.info["status"] == "running")
             watching = (self.info["prepared"] and self.info["status"] == "running" and not waiting and not reattach)
             self.waiting_lbl.setVisible(watching)
@@ -444,6 +499,25 @@ class FixDialog(QDialog):
         self.banner.show_msg("ok" if ok else "fail", msg)
         self.back_btn.show()
         self.changed.emit()
+
+    def _auto_ready(self, *_):
+        self.auto_btn.setEnabled(bool(self.g_host.text().strip() and self.g_user.text().strip() and self.g_pw.text())
+                                 and not self.busy)
+
+    def _auto(self):
+        host, user = self.g_host.text().strip(), self.g_user.text().strip()
+        if not self._confirm(f"Sign in to Windows at {host} as {user}, attach the virtio-win CD and a 1 GiB temporary "
+                             "disk, restart Windows if needed, and install the VirtIO drivers and the guest agent?\n"
+                             "Disks and network are not switched yet: you check and apply that afterwards."):
+            return
+        self._run_view()
+
+        def done(msg):
+            self.g_pw.clear()
+            self._finish(True, msg)
+        t = workers.start(job_auto, self.ep, self.a.node, self.a.vmid, host, user, self.g_pw.text(),
+                          with_events=True, on_done=done, on_error=lambda e: self._finish(False, e))
+        self._wire(t)
 
     def _reinspect(self):
         self.recheck_btn.setEnabled(False)

@@ -145,7 +145,7 @@ def _agent_on(cfg: dict) -> bool:
     return a.startswith("1") or "enabled=1" in a
 
 
-def inspect(dst, vmid: int) -> dict:
+def inspect(dst, vmid: int, want_ip: bool = False) -> dict:
     """Read-only facts for the fix dialog."""
     cfg = dst.config(vmid)
     st = dst.status(vmid)
@@ -167,7 +167,14 @@ def inspect(dst, vmid: int) -> dict:
     return {"cfg": cfg, "status": st, "agent": agent, "drivers": drivers, "drivers_detail": drivers_detail,
             "temp_disk": bool(ferry_temp_disk(cfg)), "backups": backups,
             "prepared": MARKER + "=" in str(cfg.get("description", "")), "node": dst.node,
-            "pending": [k for k in pending if k != "description"], "network_retry": network_to_retry(vmid, dst) if agent else None}
+            "pending": [k for k in pending if k != "description"], "network_retry": network_to_retry(vmid, dst) if agent else None,
+            "guest_ip": _guest_ip(dst, cfg) if (want_ip and st == "running" and drivers is not True) else None}
+
+
+def _guest_ip(dst, cfg: dict) -> str | None:
+    from .guest import find_guest_ip
+
+    return find_guest_ip(dst, cfg)
 
 
 def _apply(dst, vmid: int, sets: dict, deletes: list[str], ev: Events) -> None:
