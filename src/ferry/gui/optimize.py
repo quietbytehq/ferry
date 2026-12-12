@@ -44,6 +44,7 @@ class OptimizePage(QWidget):
         self.src = QComboBox()
         self.src.setMinimumWidth(170)
         self.src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.src.setMinimumContentsLength(18)
         self.src.currentIndexChanged.connect(lambda *_: self._run())
         self.refresh = set_icon(QPushButton("Audit again"), "refresh")
         self.refresh.clicked.connect(self._run)

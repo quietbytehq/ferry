@@ -56,9 +56,8 @@ def job_queue_fix(ep, node, vmid, name, opt, expected, events=None):
     from ..trust import TrustError
 
     try:
-        c = connect(ep)
-        c.set_node(node)
-        with c:
+        with connect(ep) as c:
+            c.set_node(node)
             return apply_fixes(c, vmid, opt, events, expected=expected)
     except (TrustError, Cancelled):
         raise

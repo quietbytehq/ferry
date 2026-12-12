@@ -555,3 +555,30 @@ def test_fix_dialog_linux_and_dry_run(qt, monkeypatch, tmp_path):
     on_done(fixer.dry_run(LinuxPVE(LNX_CFG), 140, d._opts(), Events()))
     assert seen == [] and "real run would go ahead" in d.banner.text()      # a dry run is not a change
     assert d.save_btn.isVisibleTo(d) and "Dry run: nothing was changed" in d._report_html
+
+
+def test_queue_job_hands_back_the_failed_runs_own_record(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    try:
+        from ferry.gui import fixqueue
+    except ImportError as e:
+        pytest.skip(f"Qt widgets not available: {e}")
+
+    class Conn(FakePVE):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.closed = True
+
+        def set_node(self, node):
+            self.node = node
+
+    pve = Conn(WIN_CFG, drivers=False)
+    monkeypatch.setattr(fixqueue, "connect", lambda ep: pve)
+    rep = fixqueue.job_queue_fix(None, "pve4", 134, "clone", opts(fixes={"disks"}), dict(WIN_CFG), events=Events())
+    assert rep["result"] == "failed" and "missing driver" in rep["error"] and rep["node"] == "pve4"
+    assert rep["before"] == WIN_CFG and pve.closed and pve.calls == []
+    # stopped before any log existed (the preview no longer matches): a small record, never an older run's
+    rep2 = fixqueue.job_queue_fix(None, "pve4", 134, "clone", opts(fixes={"disks"}), dict(WIN_CFG, cores=9), events=Events())
+    assert rep2["result"] == "failed" and "changed since you looked" in rep2["error"] and "before" not in rep2
