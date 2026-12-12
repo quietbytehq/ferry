@@ -42,7 +42,7 @@ class FixOptions:
     tweaks: bool = True                 # High performance power plan, hibernation and fast startup off
     remove_vmware_tools: bool = False
     vbs_off: bool = False
-    drivers_confirmed: bool = False     # "I ran virtio-win-guest-tools.exe" (needed when the agent doesn't answer)
+    drivers_confirmed: bool = False     # ignored since 0.11.3: the drivers must be seen through the guest agent
     boot_timeout: int = 300
 
 
@@ -278,10 +278,32 @@ def retry_network(dst, vmid: int, ev: Events) -> str:
     return "Network settings put back: " + netkeep.describe(saved)
 
 
+def power_off(dst, vmid: int, ev: Events, button_wait: int = 120, user_wait: int = 900) -> None:
+    """Clean shutdown. If Windows ignores the request (Windows Server at the logon screen, an update, a dialog),
+    ask the user to shut it down from inside and keep watching: no failure, no forced stop."""
+    try:
+        dst.shutdown(vmid, timeout=button_wait)
+        return
+    except TimeoutError:
+        pass
+    ev.log(f"Windows ignored the shutdown request. Please shut it down yourself now: Proxmox → VM {vmid} → Console → "
+           "Start → Shut down. Ferry waits up to 15 minutes and carries on by itself when the VM is off.", "warn")
+    ev.stage("Waiting for you to shut Windows down inside the VM")
+    t0 = time.time()
+    while time.time() - t0 < user_wait:
+        ev.check_cancel()
+        if dst.status(vmid) == "stopped":
+            ev.log("The VM is off", "ok")
+            return
+        time.sleep(10)
+    raise RuntimeError(f"VM {vmid} is still running after waiting {user_wait // 60} minutes, so nothing was changed. "
+                       "Shut Windows down from inside the VM, then click Apply again")
+
+
 def restart_vm(dst, vmid: int, ev: Events) -> str:
     """Full power-off and start, so changes that wait for a restart (CD drive, agent, controller) take effect."""
     ev.stage("Restarting the VM so the CD drive and the guest agent setting take effect")
-    dst.shutdown(vmid, timeout=300)
+    power_off(dst, vmid, ev)
     dst.start(vmid)
     ev.log("VM restarted", "ok")
     return ("VM restarted. In Windows, open the CD drive and run virtio-win-guest-tools.exe, then come back and "
@@ -323,17 +345,18 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
             if not win:
                 raise RuntimeError("Disk and network changes are only for Windows 10/11 and Server 2016 or newer")
             ev.stage("Checking the VirtIO drivers inside Windows")
-            if agent:
-                ok, detail = drivers_installed(dst, vmid)
-                if not ok:
-                    raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
-                ev.log(detail, "ok")
-            elif opt.drivers_confirmed:
-                ev.log("The guest agent doesn't answer: going ahead on your confirmation that "
-                       "virtio-win-guest-tools.exe ran", "warn")
-            else:
-                raise RuntimeError("The guest agent doesn't answer, so Ferry can't check the drivers. Run "
-                                   "virtio-win-guest-tools.exe in Windows, restart the VM, or tick 'I ran it'.")
+            # no switch without proof: a disk on VirtIO without its driver means Windows can't boot
+            if not was_running:
+                raise RuntimeError("Start the VM first: Ferry checks inside the running Windows that the VirtIO "
+                                   "drivers are installed before it switches the disks or network")
+            if not agent:
+                raise RuntimeError("The guest agent doesn't answer, so Ferry can't see whether the VirtIO drivers are "
+                                   "installed. Run virtio-win-guest-tools.exe from the virtio-win CD inside Windows "
+                                   "(it installs the drivers and the agent), then try again")
+            ok, detail = drivers_installed(dst, vmid)
+            if not ok:
+                raise RuntimeError(f"{detail}. Run virtio-win-guest-tools.exe from the CD drive inside Windows first.")
+            ev.log(detail, "ok")
 
         saved_net = None
         if need_drivers and "nics" in opt.fixes and opt.keep_ip:
@@ -364,10 +387,22 @@ def apply_fixes(dst, vmid: int, opt: FixOptions, ev: Events) -> dict:
 
         if was_running:
             ev.stage("Shutting the VM down cleanly")
-            dst.shutdown(vmid, timeout=300)
+            power_off(dst, vmid, ev)
         if opt.backup_storage:
             ev.stage(f"Backing up VM {vmid} to {opt.backup_storage} (stop mode)")
-            rep["backup"] = dst.backup(vmid, opt.backup_storage, ev)
+            try:
+                rep["backup"] = dst.backup(vmid, opt.backup_storage, ev)
+            except Exception as e:  # noqa: BLE001
+                # nothing in the VM's configuration changed yet: bring it back as it was (audit M2)
+                ev.log(f"Backup failed: {e}", "error")
+                if was_running:
+                    try:
+                        dst.start(vmid)
+                        ev.log("VM started again, unchanged", "ok")
+                    except Exception as e2:  # noqa: BLE001
+                        ev.log(f"Couldn't start the VM again ({e2}): start it in Proxmox", "error")
+                raise RuntimeError(f"The backup failed ({e}). Nothing was changed"
+                                   + (" and the VM was started again." if was_running else ".")) from e
             save()
             ev.log(f"Backup: {rep['backup']} (restore point)", "ok")
 

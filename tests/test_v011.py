@@ -300,24 +300,25 @@ def test_missing_drivers_or_silent_agent_stops_before_any_change(tmp_path, monke
     with pytest.raises(RuntimeError, match="missing driver"):
         fixer.apply_fixes(pve, 134, opts(fixes={"disks"}), Events())
     pve = FakePVE(WIN_CFG, agent=False)
-    with pytest.raises(RuntimeError, match="tick 'I ran it'"):
+    with pytest.raises(RuntimeError, match="Run virtio-win-guest-tools.exe"):
         fixer.apply_fixes(pve, 134, opts(fixes={"disks"}), Events())
     assert pve.calls == [] and pve.state == "running"
 
 
-def test_no_agent_path_with_confirmation(tmp_path, monkeypatch):
+def test_no_driver_switch_without_proof(tmp_path, monkeypatch):
+    """What happened to VM 130: the 'I ran the tools' tick let Ferry switch disks Windows had no driver for.
+    Since 0.11.3 nothing changes unless the guest agent answers and shows the drivers."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     cfg = dict(WIN_CFG)
     cfg.pop("agent", None)
     pve = FakePVE(cfg, agent=False)
-    orig_start = pve.start
-
-    def start(vmid):
-        orig_start(vmid)
-        pve.agent = True                                          # the guest tools installed qemu-ga
-    pve.start = start
-    rep = fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, drivers_confirmed=True), Events())
-    assert rep["result"] == "success" and pve.cfg["agent"] == "enabled=1" and "network" not in rep
+    with pytest.raises(RuntimeError, match="guest agent doesn't answer"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, drivers_confirmed=True), Events())
+    assert pve.cfg == cfg and pve.state == "running" and pve.calls == []
+    pve.state = "stopped"
+    with pytest.raises(RuntimeError, match="Start the VM first"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks"}), Events())
+    assert pve.cfg == cfg
 
 
 def test_backup_runs_while_stopped_and_cpu_fixes(tmp_path, monkeypatch):
@@ -601,3 +602,84 @@ def test_cancelling_the_iso_download_does_not_fall_back_to_the_node(monkeypatch)
     with pytest.raises(Cancelled):
         winopt.get_virtio_iso(Dst(), ev)
     assert not Dst.asked
+
+
+def test_ssh_without_a_key_says_how_to_fix_it():
+    import paramiko
+
+    from ferry.trust import connect_ssh
+
+    class Client:
+        def connect(self, *a, **k):
+            raise paramiko.SSHException("No authentication methods available")
+    with pytest.raises(RuntimeError, match="Set up SSH key"):
+        connect_ssh(Client(), "172.16.0.46", 22, username="root")
+
+
+def test_failed_backup_starts_the_vm_again_unchanged(tmp_path, monkeypatch):
+    """What happened to VM 115: the backup was refused after the clean shutdown, and the VM stayed off (audit M2)."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    pve = FakePVE(WIN_CFG)
+
+    def refused(vmid, storage, ev=None):
+        raise RuntimeError("400 Bad Request: Parameter verification failed.")
+    pve.backup = refused
+    with pytest.raises(RuntimeError, match="backup failed.*Nothing was changed and the VM was started again"):
+        fixer.apply_fixes(pve, 134, opts(fixes={"disks", "nics"}, backup_storage="ProxmoxBackupServer"), Events())
+    assert pve.state == "running"
+    assert pve.cfg["sata0"] == WIN_CFG["sata0"] and pve.cfg["net0"] == WIN_CFG["net0"]
+
+
+def test_backup_uses_the_api_spelling_of_notes():
+    from ferry.connectors.proxmox import ProxmoxConnector
+
+    sent = []
+
+    class Node:
+        def __init__(self, path=""):
+            self.path = path
+
+        def __call__(self, *a):
+            return self
+
+        def __getattr__(self, n):
+            return Node(self.path + "." + n)
+
+        def post(self, **kw):
+            sent.append(kw)
+            return "UPID:x"
+
+        def get(self, **kw):
+            return [{"ctime": 4102444800, "volid": "pbs:backup/vm/115/x"}]
+
+    c = ProxmoxConnector.__new__(ProxmoxConnector)
+    c.api, c.node = Node(), "pve3"
+    c.wait_task = lambda *a, **k: None
+    assert c.backup(115, "pbs") == "pbs:backup/vm/115/x"
+    assert "notes-template" in sent[0] and "notes_template" not in sent[0]
+
+
+def test_ignored_shutdown_waits_for_the_user_instead_of_failing(monkeypatch):
+    """What happened to VM 130: Windows ignored the power button twice and the run failed after 5 minutes."""
+    clock = [0.0]
+    monkeypatch.setattr(fixer.time, "time", lambda: clock[0])
+    monkeypatch.setattr(fixer.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    class Dst:
+        polls = 0
+
+        def shutdown(self, vmid, timeout=300):
+            raise TimeoutError("ignored")
+
+        def status(self, vmid):
+            Dst.polls += 1
+            return "stopped" if Dst.polls > 3 else "running"     # the user shuts Windows down after a while
+    ev = Events()
+    fixer.power_off(Dst(), 130, ev)
+    assert Dst.polls == 4
+
+    class Never(Dst):
+        def status(self, vmid):
+            return "running"
+    with pytest.raises(RuntimeError, match="still running after waiting 15 minutes, so nothing was changed"):
+        fixer.power_off(Never(), 130, ev)

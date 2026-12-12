@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QVBoxLayout, QWidget,
@@ -53,8 +53,8 @@ guest agent on and (if ticked) restarts the VM.</li>
 <li>Open the VM's screen: Proxmox → the VM → <b>Console</b>, and log in to Windows.</li>
 <li>In Windows open <b>File Explorer → This PC → CD Drive (virtio-win)</b> and double-click
 <b>virtio-win-guest-tools.exe</b>. Accept the licence and keep the default choices until it says it finished.</li>
-<li>Come back here and click <b>Check again</b>. When the line at the top says <i>guest agent answers · VirtIO drivers
-installed</i>, click <b>Apply…</b>.</li>
+<li>Stay here: Ferry checks every 15 seconds. When the line at the top says <i>guest agent answers · VirtIO drivers
+installed</i>, <b>Apply…</b> becomes available.</li>
 </ol>"""
 
 GUIDE_AFTER = ("Check in Windows (Proxmox → the VM → Console): <b>ipconfig /all</b> should show the same IP address on a "
@@ -179,8 +179,14 @@ class FixDialog(QDialog):
         self.restart.setChecked(True)
         self.prep_btn = set_icon(QPushButton("Attach the drivers…"), "zap")
         self.prep_btn.clicked.connect(self._prepare)
-        self.ran_tools = QCheckBox("I ran virtio-win-guest-tools.exe in this VM")
-        self.ran_tools.toggled.connect(self._refresh)
+        self.waiting_lbl = QLabel()
+        self.waiting_lbl.setObjectName("hint")
+        self.waiting_lbl.setWordWrap(True)
+        self.waiting_lbl.hide()
+        # after 'Attach the drivers' the dialog checks the VM by itself until the agent and drivers show up
+        self.poll = QTimer(self)
+        self.poll.setInterval(15000)
+        self.poll.timeout.connect(self._poll)
         prow = QHBoxLayout()
         prow.addWidget(self.prep_btn)
         prow.addStretch()
@@ -189,7 +195,7 @@ class FixDialog(QDialog):
         dl.addWidget(self.guide)
         dl.addWidget(self.restart)
         dl.addLayout(prow)
-        dl.addWidget(self.ran_tools)
+        dl.addWidget(self.waiting_lbl)
 
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -275,7 +281,26 @@ class FixDialog(QDialog):
         if self.busy:
             QMessageBox.information(self, "Still working", "Ferry is changing the VM. Wait until it has finished.")
             return
+        self.poll.stop()
         super().reject()
+
+    def _poll(self):
+        """A quiet read-only check while the user installs the drivers inside Windows."""
+        if self.busy or not self.isVisible():
+            return
+        self._last_check = time.strftime("%H:%M:%S")
+        workers.start(job_inspect, self.ep, self.a.node, self.a.vmid, on_done=self._polled,
+                      on_error=lambda e: None)
+
+    def _polled(self, info):
+        if self.busy:
+            return
+        was_ok = self.info and self.info.get("drivers") is True
+        self._inspected(info)
+        if info.get("drivers") is True and not was_ok:
+            self.poll.stop()
+            self.banner.show_msg("ok", "The guest agent answers and the VirtIO drivers are installed. Check the "
+                                       "changes below and click Apply.")
 
     def _inspect_err(self, e):
         self.state.setText("")
@@ -321,7 +346,7 @@ class FixDialog(QDialog):
             backup_storage=self.backup_to.currentData() if self.backup.isChecked() else None,
             keep_ip=self.keep_ip.isChecked(), tweaks=self.tweaks.isChecked() and self.a.os == "Windows",
             remove_vmware_tools=self.vmtools.isChecked(), vbs_off=self.vbs.isChecked(),
-            drivers_confirmed=self.ran_tools.isChecked())
+            drivers_confirmed=False)
 
     def _refresh(self, *_):
         if not self.info:
@@ -338,8 +363,7 @@ class FixDialog(QDialog):
                  "Ferry can't see inside this VM yet (no guest agent). ")
                 + "Windows needs the VirtIO drivers before the disks and network can switch. Ferry puts the virtio-win CD and "
                 "a small temporary disk in the VM and turns the guest agent on. Then, inside Windows, run virtio-win-guest-tools.exe from the CD; it installs "
-                "the drivers and the guest agent." + (" Afterwards tick the box below, or restart the VM so Ferry can "
-                                                      "check the drivers itself." if not agent else ""))
+                "the drivers and the guest agent. Ferry then sees the drivers by itself.")
             waiting = self.info["prepared"] and self.info["status"] == "running" and bool(self.info.get("pending"))
             if waiting:
                 self.drv_text.setText(
@@ -349,7 +373,21 @@ class FixDialog(QDialog):
             self.prep_btn.setText("Restart the VM…" if waiting else "Attach the drivers…")
             self.prep_btn.setVisible(waiting or not self.info["prepared"])
             self.restart.setVisible(not self.info["prepared"] and self.info["status"] == "running")
-            self.ran_tools.setVisible(not agent)
+            watching = (self.info["prepared"] and self.info["status"] == "running" and not waiting)
+            self.waiting_lbl.setVisible(watching)
+            if watching:
+                self.waiting_lbl.setText(
+                    "<b>Ferry is waiting for the drivers.</b> Run virtio-win-guest-tools.exe in Windows now (step 4 "
+                    "above). Ferry checks the VM every 15 seconds and enables Apply as soon as the guest agent answers "
+                    "and the drivers are there. You don't need to close this window."
+                    + (" Last check: " + self._last_check if getattr(self, "_last_check", "") else ""))
+                if not self.poll.isActive() and not self.busy:
+                    self.poll.start()
+            elif self.poll.isActive():
+                self.poll.stop()
+        elif self.poll.isActive():
+            self.poll.stop()
+            self.waiting_lbl.hide()
             self.guide.setVisible(not waiting)
         lines = preview(self.info["cfg"], o)
         steps = []
@@ -364,7 +402,7 @@ class FixDialog(QDialog):
             steps.append("Put the static IP settings back on the new network card")
         self.preview.setPlainText(("\n".join(lines) if lines else "Nothing to change.")
                                   + ("\n\nOrder: " + " → ".join(steps) if lines and steps else ""))
-        can = bool(lines) and (not need or drivers_ok or (not self.info["agent"] and self.ran_tools.isChecked()))
+        can = bool(lines) and (not need or drivers_ok)
         self.apply_btn.setEnabled(can and not self.busy)
 
     # ---------------------------------------------------------------- actions

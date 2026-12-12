@@ -164,6 +164,17 @@ def connect_ssh(client, host: str, port: int, **kw) -> None:
         raise TrustError("ssh", host, port, ssh_fingerprint(e.key), changed=True,
                          old=ssh_fingerprint(e.expected_key),
                          data={"key_type": e.key.get_name(), "key_b64": e.key.get_base64()}) from e
+    except (paramiko.AuthenticationException, paramiko.SSHException) as e:
+        text = str(e)
+        if isinstance(e, paramiko.AuthenticationException) or "No authentication methods" in text:
+            user = kw.get("username") or "root"
+            raise RuntimeError(
+                f"Ferry can't log in to {user}@{host} over SSH ({text}). Ferry needs SSH to the Proxmox node for some "
+                "steps (copying disks, checking the virtio-win ISO). In Connections, select this Proxmox connection "
+                "and click 'Set up SSH key' once (it asks for the root password one time and works for every node of "
+                "the cluster), then try again. The Snap and Windows versions keep their own key, so do this once in "
+                "each copy of Ferry you use.") from e
+        raise
 
 
 # ---------------------------------------------------------------- accept

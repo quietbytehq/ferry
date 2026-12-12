@@ -384,7 +384,12 @@ class ProxmoxConnector(Connector):
             if self.status(vmid) == "stopped":
                 return
             time.sleep(5)
-        raise TimeoutError(f"VM {vmid} did not shut down within {timeout}s")
+        raise TimeoutError(
+            f"VM {vmid} did not shut down within {timeout}s, so nothing was changed and it is still running. Windows "
+            "ignores the virtual power button when nobody is logged in on Windows Server (and some locked-down "
+            "PCs), or while an update or a dialog blocks it. Log in on the VM's console in Proxmox and shut Windows "
+            "down from the Start menu, or install the guest agent (virtio-win-guest-tools.exe) and restart the VM "
+            "once, then try again")
 
     def agent_exec(self, vmid: int, command: list[str], timeout: int = 120, with_code: bool = False):
         q = self.api.nodes(self.node).qemu(vmid).agent
@@ -436,8 +441,15 @@ class ProxmoxConnector(Connector):
     def backup(self, vmid: int, storage: str, ev=None) -> str:
         """Back up a VM with vzdump in stop mode; waits and returns the backup's volume id."""
         started = time.time()
-        upid = self.api.nodes(self.node).vzdump.post(vmid=vmid, storage=storage, mode="stop", compress="zstd",
-                                                     notes_template="Ferry: before Optimize ({{guestname}})")
+        args = {"vmid": vmid, "storage": storage, "mode": "stop", "compress": "zstd",
+                "notes-template": "Ferry: before Optimize ({{guestname}})"}   # the API spells it with a hyphen
+        try:
+            upid = self.api.nodes(self.node).vzdump.post(**args)
+        except Exception as e:  # noqa: BLE001
+            if "notes" not in str(e):
+                raise
+            args.pop("notes-template")      # an older Proxmox without backup notes: back up without them
+            upid = self.api.nodes(self.node).vzdump.post(**args)
         self.wait_task(upid, timeout=6 * 3600, ev=ev)
         items = [c for c in self.api.nodes(self.node).storage(storage).content.get(content="backup", vmid=vmid)
                  if int(c.get("ctime", 0)) >= int(started) - 120]
