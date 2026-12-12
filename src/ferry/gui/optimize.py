@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSplitter, QTextBrowser,
     QVBoxLayout, QWidget,
@@ -30,8 +30,11 @@ def job_audit(ep):
 
 
 class OptimizePage(QWidget):
+    audited = Signal()                      # fresh results are on the page (the home page shows the numbers)
+
     def __init__(self):
         super().__init__()
+        self.summary: dict | None = None
         self.endpoints: dict[str, cfg.Endpoint] = {}
         self.audits: list[VMAudit] = []
         self.load: dict = {}
@@ -39,17 +42,25 @@ class OptimizePage(QWidget):
         self.current = None
 
         self.src = QComboBox()
-        self.src.setMinimumWidth(240)
+        self.src.setMinimumWidth(170)
+        self.src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.src.currentIndexChanged.connect(lambda *_: self._run())
         self.refresh = set_icon(QPushButton("Audit again"), "refresh")
         self.refresh.clicked.connect(self._run)
-        self.export_btn = set_icon(QPushButton("Export to Excel…"), "folder")
+        self.export_btn = set_icon(QPushButton("Export…"), "folder")
+        self.export_btn.setToolTip("Save the audit as an Excel workbook: a sheet of VMs, one of findings and one of hosts")
         self.export_btn.clicked.connect(self._export)
         self.export_btn.setEnabled(False)
+        self.queue_btn = set_icon(QPushButton("Fix several VMs…"), "zap")
+        self.queue_btn.setToolTip("Tick several VMs and let Ferry make the default changes one VM after another. "
+                                  "Nothing changes until you tick, start and confirm.")
+        self.queue_btn.clicked.connect(self._queue)
+        self.queue_btn.setEnabled(False)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search VMs…")
         self.search.addAction(icon("search", "#97A3AF", 16), QLineEdit.LeadingPosition)
         self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(140)
         self.search.textChanged.connect(self._filter)
         top = QHBoxLayout()
         lbl = QLabel("Cluster")
@@ -58,6 +69,7 @@ class OptimizePage(QWidget):
         top.addWidget(self.src)
         top.addWidget(self.refresh)
         top.addWidget(self.export_btn)
+        top.addWidget(self.queue_btn)
         top.addStretch()
         top.addWidget(self.search)
 
@@ -149,7 +161,8 @@ class OptimizePage(QWidget):
         self.src.blockSignals(False)
         has = self.src.count() > 0
         self.empty.setVisible(not has)
-        for wdg in (self.vm_table, self.detail, self.hosts, self.refresh, self.export_btn, self.search, self.src):
+        for wdg in (self.vm_table, self.detail, self.hosts, self.refresh, self.export_btn, self.queue_btn, self.search,
+                    self.src):
             wdg.setVisible(has and wdg is not self.detail)
         if not has:
             self.banner.hide()
@@ -167,6 +180,7 @@ class OptimizePage(QWidget):
         gen = self._gen
         self.refresh.setEnabled(False)
         self.export_btn.setEnabled(False)
+        self.queue_btn.setEnabled(False)
         self.vm_table.setRowCount(0)
         self.detail.hide()
         self.banner.show_msg("info", f"Reading the settings of every VM on {name}… (read-only)")
@@ -187,6 +201,13 @@ class OptimizePage(QWidget):
         self.audits, self.load, self.nodes = res
         self.refresh.setEnabled(True)
         self.export_btn.setEnabled(bool(self.audits))
+        from .fixqueue import candidates
+
+        self.queue_btn.setEnabled(bool(candidates(self.audits)))
+        self.summary = {"cluster": self._ran_for, "vms": len(self.audits),
+                        "need": sum(1 for a in self.audits if a.tone == "fail"),
+                        "could": sum(1 for a in self.audits if a.tone == "warn")}
+        self.audited.emit()
         t = self.vm_table
         t.setRowCount(0)
         for i, a in enumerate(self.audits):
@@ -270,6 +291,18 @@ class OptimizePage(QWidget):
 
         all_avx2 = bool(self.nodes) and all("avx2" in str(n.get("flags", "")).split() for n in self.nodes.values())
         d = FixDialog(self, self.endpoints[self._ran_for], a, all_avx2)
+        changed = []
+        d.changed.connect(lambda: changed.append(1))
+        d.exec()
+        if changed:
+            self._run()
+
+    def _queue(self):
+        if not self.audits or self._ran_for not in self.endpoints:
+            return
+        from .fixqueue import FixQueueDialog
+
+        d = FixQueueDialog(self, self.endpoints[self._ran_for], self.audits)
         changed = []
         d.changed.connect(lambda: changed.append(1))
         d.exec()

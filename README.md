@@ -90,7 +90,7 @@ Part of the pre-flight checks, read-only. Ferry never changes your hosts. For th
 - **Trust on first use.** The first time Ferry meets a server it shows the certificate (or SSH host key) fingerprint and asks you to confirm it. Ferry remembers what you approve and refuses, with a warning, if it ever changes.
   - **SSH** (Proxmox nodes, ESX hosts): the host key is checked on the connection itself, before any password or key is offered.
   - **The Proxmox node's disk download** is pinned to the certificate you approved, or, for a connection set to trust CA-signed certificates, checked against the node's CA list. It never runs without a check.
-  - **HTTPS logins to vCenter/ESXi, Proxmox and WinRM** (known limit, being fixed in 0.12): for self-signed certificates Ferry checks the fingerprint on a separate connection just before it logs in, and the login connection itself isn't pinned yet. Someone able to intercept traffic on your network could pass the check and then intercept the login. Until 0.12, use Ferry on a network you trust, or give the servers CA-signed certificates and tick "trusted CA". Use a Proxmox API token rather than the root password.
+  - **HTTPS logins to vCenter/ESXi, Proxmox and WinRM** are pinned to the certificate you approved: the connection that carries your password is the one that is checked, and a different certificate ends the connection before anything is sent. Proxmox accounts with two-factor sign-in need an API token.
 - **Passwords** stay in the system keyring, never in files, reports or logs.
 - **Proxmox API tokens** are supported (recommended): create a token for a dedicated user in Datacenter → Permissions → API Tokens. The root password is then only typed once, to install Ferry's SSH key, and isn't saved.
 - **Ferry's SSH key** is encrypted with a random passphrase kept in the keyring, so the key file alone is useless. **Remove Ferry key** takes it off the host (on a cluster: every node).
@@ -98,7 +98,21 @@ Part of the pre-flight checks, read-only. Ferry never changes your hosts. For th
 - **Untrusted source data:** VM names become safe Proxmox/Windows names, and MAC addresses are accepted only in plain MAC format.
 - **Staged disk copies** on the Proxmox node are readable by root only and cleaned up after each disk.
 - **ESX 3.x trade-off:** these hosts only speak old SSH algorithms (SHA-1, CBC), so Ferry enables them for those connections only, and the password reaches the SSH helper through an environment variable. Prefer an SSH key on those hosts where possible.
+- **Old TLS and SSH, said plainly:** the "Old ESXi (5.x / 6.0): allow old TLS versions" option allows TLS 1.0 and old ciphers for that connection only. The pinned certificate still decides who Ferry talks to, but traffic recorded on the network could be decrypted later by someone who obtains the server's key. Use it only for hosts that need it.
+- **Secrets handed to helper programs:** when the `ssh` program needs an ESX password, or the passphrase of Ferry's own key for a disk copy, Ferry passes it to its helper through that one child process's environment. It is never on a command line, but other programs running as you on this computer could read it while the copy runs.
+- **Web proxies:** Ferry talks to hypervisors directly and ignores the system proxy for its whole process. On a network that only allows downloads through a proxy, the one internet download (the virtio-win ISO) is done by the Proxmox node instead.
+- **A guest's administrator password** (the hands-free driver step) is used for that step only, kept in memory, never saved or logged, and sent only over HTTPS pinned as above or over NTLM-encrypted WinRM.
 - **Releases** are built from actions pinned to exact commits, downloaded tools are checksum-verified, and every release has a `SHA256SUMS` file. Windows binaries aren't code-signed yet, so Windows SmartScreen will warn on first run.
+
+### New in 1.0 alpha
+
+- **Home page** with where things stand and where to start.
+- **Fix several VMs:** on the Optimize page, tick VMs and Ferry makes the default changes one VM after another: backup first, each VM checked before the next begins, one report at the end. Nothing is ticked for you, and one confirmation names every VM and its node.
+- **Dry run** in *Fix this VM*: every check of a real run, and what would change, without changing anything.
+- **Run reports:** every fix leaves a page (HTML) beside its log: what changed, the restore point, the network settings, the configuration from before.
+- **Linux guests in Fix this VM:** disks on IDE/SATA and emulated network cards can move to VirtIO once Ferry has seen, through the guest agent and read-only, that the start-up image holds the VirtIO SCSI driver. Without that proof nothing is switched.
+- **More fixes:** `cache=unsafe` back to the safe default, discard on disks that lack it.
+- **Hands-free driver step** for Windows with the guest's administrator sign-in.
 
 ### Resume
 

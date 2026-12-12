@@ -59,6 +59,9 @@ class ConnectionDialog(QDialog):
         self.unenc_smb = QCheckBox("Allow unencrypted SMB (only for Windows Server 2008 R2 or older, on a trusted network)")
         # vmware
         self.legacy_tls = QCheckBox("Old ESXi (5.x / 6.0): allow old TLS versions")
+        self.legacy_tls.setToolTip("Allows TLS 1.0 and old ciphers for this connection only. Ferry still accepts only the "
+                                   "certificate you approved, but traffic recorded on the network could be decrypted "
+                                   "later by someone who gets the server's key. Tick it only for hosts that need it.")
         # proxmox
         self.node = QLineEdit()
         self.node.setPlaceholderText("leave empty to use the first node")

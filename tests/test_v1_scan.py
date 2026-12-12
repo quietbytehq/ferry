@@ -130,7 +130,7 @@ def test_stale_audit_answer_is_dropped(monkeypatch):
             return Combo.name
     stub = type("W", (), {"__getattr__": lambda self, n: (lambda *a, **k: None)})()
     page.src, page.endpoints, page._show = Combo(), {"A": 1, "B": 2}, lambda res: shown.append(res)
-    for n in ("refresh", "export_btn", "vm_table", "detail", "banner"):
+    for n in ("refresh", "export_btn", "queue_btn", "vm_table", "detail", "banner"):
         setattr(page, n, stub)
     page.isVisible = lambda: True
     page._run()

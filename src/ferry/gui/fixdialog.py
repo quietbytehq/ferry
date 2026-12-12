@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 
 from ..audit import FIXES, VMAudit
 from ..connectors import connect
-from ..fixer import DRIVER_FIXES, FixOptions, apply_fixes, inspect, prepare, preview, restart_vm, retry_network
+from ..fixer import (DRIVER_FIXES, FixOptions, apply_fixes, driver_proof, dry_run, inspect, latest_report, prepare,
+                     preview, restart_vm, retry_network, steps)
 from ..legal import DISCLAIMER, SHORT
 from . import workers
 from .widgets import Banner, set_icon, subhead
@@ -78,6 +79,31 @@ GUIDE_AFTER = ("Check in Windows (Proxmox → the VM → Console): <b>ipconfig /
 def job_fix(ep, node, vmid, opt, expected=None, events=None):
     with _conn(ep, node) as c:
         return apply_fixes(c, vmid, opt, events, expected=expected)
+
+
+def job_dry(ep, node, vmid, opt, expected=None, events=None):
+    with _conn(ep, node) as c:
+        return dry_run(c, vmid, opt, events, expected=expected)
+
+
+GUIDE_LINUX = """<b>What Ferry needs before it switches a Linux VM</b>
+<ol style="margin-left:-20px">
+<li><b>The guest agent.</b> Inside the VM install and start it: <i>apt install qemu-guest-agent</i> (Debian, Ubuntu)
+or <i>dnf install qemu-guest-agent</i> (RHEL, Rocky, Alma, Fedora), then <i>systemctl enable --now
+qemu-guest-agent</i>. If the agent option is still off in Proxmox, untick the disk and network changes here, apply
+'Turn on the QEMU guest agent' alone, and come back.</li>
+<li><b>Proof that Linux can boot from a VirtIO disk.</b> Ferry asks the agent, read-only, whether the start-up image
+holds the VirtIO SCSI driver. The line above says what it found and what to run if it is missing.</li>
+<li>Click <b>Check again</b>. When the proof is there, <b>Apply…</b> becomes available. The network card keeps its MAC
+address and its place in the VM, so Linux normally keeps the interface name and its IP settings.</li>
+</ol>"""
+
+
+def open_file(path: str) -> bool:
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+
+    return bool(path) and QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
 
 class FixDialog(QDialog):
@@ -168,7 +194,7 @@ class FixDialog(QDialog):
         self.vbs.setToolTip("Virtualization-based security protects the Windows kernel. Turning it off removes that "
                             "protection; do it only if your security policy allows it.")
         win = a.os == "Windows"
-        for w in (self.tweaks, self.vmtools, self.vbs):
+        for w in (self.tweaks, self.vmtools, self.vbs, self.keep_ip):
             w.setVisible(win)
         opts = QVBoxLayout()
         opts.setSpacing(6)
@@ -239,6 +265,9 @@ class FixDialog(QDialog):
         al.addLayout(arow)
         self.manual_head = subhead("Or do it by hand")
         dl.addWidget(subhead("Step 1: VirtIO drivers"))
+        self.linux = a.os == "Linux"
+        if self.linux:
+            self.guide.setText(GUIDE_LINUX)
         dl.addWidget(self.drv_text)
         dl.addWidget(self.auto_box)
         dl.addWidget(self.manual_head)
@@ -298,6 +327,19 @@ class FixDialog(QDialog):
         set_icon(self.apply_btn, "play")
         self.apply_btn.clicked.connect(self._apply)
         self.apply_btn.setEnabled(False)
+        self.dry_btn = QPushButton("Dry run")
+        self.dry_btn.setToolTip("Run every check of a real run and show what would happen. Nothing is changed: the VM "
+                                "keeps running and Proxmox is only read.")
+        self.dry_btn.clicked.connect(self._dry)
+        self.dry_btn.setEnabled(False)
+        self.report_btn = set_icon(QPushButton("Open report"), "folder")
+        self.report_btn.setToolTip("The report of this run as a page you can read, print or send")
+        self.report_btn.clicked.connect(self._open_report)
+        self.report_btn.hide()
+        self.save_btn = QPushButton("Save report…")
+        self.save_btn.clicked.connect(self._save_report)
+        self.save_btn.hide()
+        self._report_path, self._report_html = "", ""
         self.close_btn = QPushButton("Close")
         self.close_btn.clicked.connect(self.reject)
         self.back_btn = QPushButton("Back to the VM")
@@ -310,8 +352,11 @@ class FixDialog(QDialog):
         notice.setToolTip(DISCLAIMER)
         bottom = QHBoxLayout()
         bottom.addWidget(notice, 1)
+        bottom.addWidget(self.report_btn)
+        bottom.addWidget(self.save_btn)
         bottom.addWidget(self.back_btn)
         bottom.addWidget(self.close_btn)
+        bottom.addWidget(self.dry_btn)
         bottom.addWidget(self.apply_btn)
 
         lay = QVBoxLayout(self)
@@ -363,7 +408,9 @@ class FixDialog(QDialog):
             self.g_host.setText(info["guest_ip"])        # found in the node's neighbour table; the user can correct it
         bits = [info["status"]]
         bits.append("guest agent answers" if info["agent"] else "guest agent doesn't answer")
-        if info["drivers"] is not None:
+        if info["drivers"] is not None and self.linux:
+            bits.append("Linux can boot from VirtIO" if info["drivers"] else "not ready for VirtIO yet")
+        elif info["drivers"] is not None:
             bits.append("VirtIO drivers installed" if info["drivers"] else "VirtIO drivers not installed yet")
         if info["prepared"]:
             bits.append("virtio-win CD attached by Ferry")
@@ -406,10 +453,22 @@ class FixDialog(QDialog):
             return
         o = self._opts()
         need = bool(o.fixes & DRIVER_FIXES)
-        drivers_ok = self.info["drivers"] is True
+        proof, proof_text = driver_proof(self.info, o.fixes)
+        drivers_ok = proof is True
         self.drv_box.setVisible(need and not drivers_ok)
-        self.keep_ip.setVisible("nics" in o.fixes)
-        if need and not drivers_ok:
+        self.keep_ip.setVisible("nics" in o.fixes and self.a.os == "Windows")
+        if need and not drivers_ok and self.linux:
+            self.drv_text.setText(
+                (proof_text + "." if proof_text else
+                 ("The VM is off: start it, then click Check again. " if self.info["status"] != "running" else
+                  "Ferry can't see inside this VM yet (the guest agent doesn't answer). "))
+                + ("" if proof_text else "Linux has the VirtIO drivers in its kernel, but Ferry switches the disks only "
+                   "after it has seen, through the guest agent, that Linux can boot from them."))
+            for w in (self.auto_box, self.manual_head, self.restart, self.prep_btn, self.waiting_lbl):
+                w.hide()
+            if self.poll.isActive():
+                self.poll.stop()
+        elif need and not drivers_ok:
             agent = self.info["agent"]
             self.drv_text.setText(
                 ("The guest agent answers but the VirtIO drivers aren't installed yet. " if agent else
@@ -451,30 +510,13 @@ class FixDialog(QDialog):
             self.poll.stop()
             self.waiting_lbl.hide()
         lines = preview(self.info["cfg"], o)
-        running = self.info["status"] == "running"
-        steps = []
-        if lines and "nics" in o.fixes and o.keep_ip and running:
-            steps.append("Save the static IP settings inside Windows (read-only)")
-        if lines and running:
-            steps.append("Shut the VM down cleanly")
-        if lines and o.backup_storage:
-            steps.append(f"Back up to {o.backup_storage} (stop mode): the restore point, taken before any change")
-        if lines:
-            steps.append("Make the configuration changes above, then check every disk and MAC address")
-        if lines and (running or need):
-            steps.append("Start the VM and wait for it" + ("; put everything back if Windows doesn't come back" if need else ""))
-        if lines and "nics" in o.fixes and o.keep_ip:
-            steps.append("Put the static IP settings back on the new network card and check them")
-        extras = [t for t, on in (("power plan, hibernation and fast startup", o.tweaks),
-                                  ("uninstall VMware Tools", o.remove_vmware_tools),
-                                  ("Memory Integrity / VBS off", o.vbs_off)) if on]
-        if lines and extras and (running or need):
-            steps.append("Last, inside Windows: " + "; ".join(extras) + " (not undone by a rollback)")
-        order = "\n".join(f"  {n}. {t}" for n, t in enumerate(steps, 1))
+        todo = steps(self.info["cfg"], o, self.info["status"] == "running")
+        order = "\n".join(f"  {n}. {t}" for n, t in enumerate(todo, 1))
         self.preview.setPlainText(("\n".join(lines) if lines else "Nothing to change.")
-                                  + ("\n\nOrder of steps:\n" + order if lines and steps else ""))
+                                  + ("\n\nOrder of steps:\n" + order if lines and todo else ""))
         can = bool(lines) and (not need or drivers_ok)
         self.apply_btn.setEnabled(can and not self.busy)
+        self.dry_btn.setEnabled(bool(lines) and not self.busy)
 
     # ---------------------------------------------------------------- actions
     def _confirm(self, what: str) -> bool:
@@ -486,8 +528,11 @@ class FixDialog(QDialog):
         self.form_scroll.hide()
         self.run_view.show()
         self.apply_btn.setEnabled(False)
+        self.dry_btn.setEnabled(False)
         self.close_btn.setEnabled(False)
         self.back_btn.hide()
+        self.report_btn.hide()
+        self.save_btn.hide()
         self.after.hide()
         self.recheck_btn.setEnabled(False)
         self.net_btn.setEnabled(False)
@@ -502,7 +547,7 @@ class FixDialog(QDialog):
     def _line(self, mark, text):
         self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {mark} {text}")
 
-    def _finish(self, ok: bool, msg: str):
+    def _finish(self, ok: bool, msg: str, changed: bool = True):
         self.busy = False
         self.bar.setRange(0, 1)
         self.bar.setValue(1)
@@ -510,7 +555,68 @@ class FixDialog(QDialog):
         self.stage.setText("Done" if ok else "Stopped")
         self.banner.show_msg("ok" if ok else "fail", msg)
         self.back_btn.show()
-        self.changed.emit()
+        if changed:
+            self.changed.emit()
+
+    def _offer_report(self, path: str = "", html: str = ""):
+        """Show the report buttons: a page already on disk (a real run) or one kept in memory (a dry run)."""
+        self._report_path, self._report_html = path, html
+        self.report_btn.setVisible(bool(path))
+        self.save_btn.setVisible(bool(path or html))
+
+    def _open_report(self):
+        if not open_file(self._report_path):
+            QMessageBox.information(self, "Report", f"The report is saved here:\n{self._report_path}\n\nUse 'Save "
+                                                    "report…' to put a copy where you can open it.")
+
+    def _save_report(self):
+        from PySide6.QtWidgets import QFileDialog
+
+        name = f"ferry-report-{self.a.name}-vm{self.a.vmid}.html".replace(" ", "-").replace("/", "-")
+        path, _ = QFileDialog.getSaveFileName(self, "Save the report", name, "Web page (*.html)")
+        if not path:
+            return
+        if not path.lower().endswith((".html", ".htm")):
+            path += ".html"
+        try:
+            html = self._report_html
+            if not html:
+                with open(self._report_path, encoding="utf-8") as f:
+                    html = f.read()
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(html)
+            self.banner.show_msg("ok", f"Report saved to {path}")
+        except OSError as e:
+            self.banner.show_msg("fail", f"Could not save the report. {e}")
+
+    def _run_failed(self, e):
+        """A real run stopped: its log and report were still written."""
+        self._finish(False, e)
+        rep_, path = latest_report(self.a.vmid)
+        if path and rep_ and rep_.get("error") and str(rep_["error"]) in str(e):
+            self._offer_report(path)
+
+    def _dry(self):
+        o = self._opts()
+        self._run_view()
+        self.stage.setText("Dry run: nothing is changed")
+
+        def done(rep_):
+            from ..report import fix_html
+
+            n = len(rep_.get("problems") or [])
+            msg = {"dry run: ready": "Dry run finished: a real run would go ahead. Nothing was changed.",
+                   "dry run: nothing to change": "Dry run finished: nothing needs changing."}.get(
+                rep_["result"], f"Dry run finished: {n} thing{'s' if n != 1 else ''} would stop a real run. "
+                                "Nothing was changed.\n• " + "\n• ".join(rep_.get("problems") or []))
+            self._finish(True, msg, changed=False)
+            if n:
+                self.banner.show_msg("warn", msg)
+            self._offer_report(html=fix_html(rep_))
+
+        t = workers.start(job_dry, self.ep, self.a.node, self.a.vmid, o, dict(self.info["cfg"]), with_events=True,
+                          on_done=done, on_error=lambda e: self._finish(False, e, changed=False))
+        self._wire(t)
 
     def _auto_ready(self, *_):
         self.auto_btn.setEnabled(bool(self.g_host.text().strip() and self.g_user.text().strip() and self.g_pw.text())
@@ -541,6 +647,8 @@ class FixDialog(QDialog):
         """From the run view back to the form, with fresh facts: the next step without closing the dialog."""
         self.run_view.hide()
         self.back_btn.hide()
+        self.report_btn.hide()
+        self.save_btn.hide()
         self.banner.hide()
         self.form_scroll.show()
         self.net_btn.setEnabled(True)
@@ -566,7 +674,12 @@ class FixDialog(QDialog):
             self._wire(t)
             return
         restart = self.restart.isChecked() and self.info["status"] == "running" and not self.info["prepared"]
-        if not self._confirm("Attach the virtio-win CD and a 1 GiB temporary disk, and turn the guest agent on?"
+        if not self._confirm("Attach the virtio-win CD and a 1 GiB temporary disk, and turn the guest agent on?\n"
+                             "In detail: the virtio-win ISO goes into the VM's CD drive (a disc that is in it now is "
+                             "replaced), a 1 GiB disk is created on the storage of the VM's first disk, the SCSI "
+                             "controller type is set to VirtIO SCSI if no disk uses another one, and a line is added "
+                             "to the VM's notes. If the ISO isn't on the cluster yet, Ferry downloads it once "
+                             "(several hundred MB)."
                              + ("\nThe VM is shut down and started again." if restart else
                                 "\nThe changes take effect at the VM's next full power-off and start.")):
             return
@@ -595,8 +708,9 @@ class FixDialog(QDialog):
             self._finish(True, msg + f" Log: {rep.get('log', '')}")
             if rep.get("warning"):
                 self.banner.show_msg("warn", msg + f" Log: {rep.get('log', '')}")
-            self.after.show()
+            self.after.setVisible(self.a.os == "Windows")
+            self._offer_report(rep.get("report", ""))
 
         t = workers.start(job_fix, self.ep, self.a.node, self.a.vmid, o, dict(self.info["cfg"]), with_events=True,
-                          on_done=done, on_error=lambda e: self._finish(False, e))
+                          on_done=done, on_error=self._run_failed)
         self._wire(t)

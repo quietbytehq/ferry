@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QButtonGroup, QHBoxLayout, QLabel, Q
 from .. import __version__
 from .connections import ConnectionsPage
 from .history import HistoryPage
+from .home import HomePage
 from .optimize import OptimizePage
 from .migrate_page import MigratePage
 from .icons import icon
@@ -28,18 +29,24 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self.setMinimumSize(980, 640)
 
+        self.home = HomePage()
         self.connections = ConnectionsPage()
         self.migrate = MigratePage()
         self.history = HistoryPage()
         self.optimize = OptimizePage()
         self.pages = QStackedWidget()
         self.pages.setObjectName("content")
-        for p in (self.migrate, self.connections, self.history, self.optimize):
+        self.order = [self.home, self.migrate, self.connections, self.history, self.optimize]
+        for p in self.order:
             self.pages.addWidget(p)
 
         self.connections.changed.connect(lambda: self.migrate.set_endpoints(self.connections.endpoints))
         self.connections.changed.connect(lambda: self.optimize.set_endpoints(self.connections.endpoints))
+        self.connections.changed.connect(lambda: self.home.set_endpoints(self.connections.endpoints))
+        self.optimize.audited.connect(lambda: self.home.set_audit(self.optimize.summary))
+        self.home.go.connect(lambda name: self.show_page(getattr(self, name)))
         self.migrate.finished.connect(self.history.reload)
+        self.migrate.finished.connect(self.home.refresh)
         self.history.resume_requested.connect(self._resume)
 
         # sidebar
@@ -56,13 +63,24 @@ class MainWindow(QMainWindow):
         name.setObjectName("appname")
         tag = QLabel("VM migration")
         tag.setObjectName("tagline")
+        pre = "".join(c for c in __version__ if c.isalpha())      # "a" in 1.0.0a1, "b" in a beta, "" in a release
+        stage = {"a": "ALPHA", "b": "BETA", "rc": "PREVIEW"}.get(pre, "")
         brand = QHBoxLayout()
         brand.setContentsMargins(6, 0, 0, 0)
         brand.setSpacing(10)
         brand.addWidget(logo)
         bcol = QVBoxLayout()
         bcol.setSpacing(0)
-        bcol.addWidget(name)
+        nrow = QHBoxLayout()
+        nrow.setSpacing(8)
+        nrow.addWidget(name)
+        if stage:
+            pill = QLabel(stage)
+            pill.setObjectName("stagepill")
+            pill.setToolTip("An early version for testing: try it on a clone first and keep a backup")
+            nrow.addWidget(pill, 0, Qt.AlignVCenter)
+        nrow.addStretch()
+        bcol.addLayout(nrow)
         bcol.addWidget(tag)
         brand.addLayout(bcol, 1)
         brand.setAlignment(Qt.AlignTop)
@@ -74,7 +92,8 @@ class MainWindow(QMainWindow):
         sl.addSpacing(4)
 
         self.group = QButtonGroup(self)
-        for i, (label, ic, page) in enumerate([("Migrate", "migrate", self.migrate),
+        for i, (label, ic, page) in enumerate([("Home", "home", self.home),
+                                               ("Migrate", "migrate", self.migrate),
                                                ("Connections", "server", self.connections),
                                                ("History", "history", self.history),
                                                ("Optimize", "zap", self.optimize)]):
@@ -119,9 +138,9 @@ class MainWindow(QMainWindow):
 
         self.migrate.set_endpoints(self.connections.endpoints)
         self.optimize.set_endpoints(self.connections.endpoints)
+        self.home.set_endpoints(self.connections.endpoints)
         self._update_foot()
-        # first run: start on Connections so the user can add hosts
-        self.show_page(self.migrate if self.connections.endpoints else self.connections)
+        self.show_page(self.home)              # on a first run it says where to begin
 
     def _update_foot(self):
         n = len(self.connections.endpoints)
@@ -143,7 +162,7 @@ class MainWindow(QMainWindow):
 
     def show_page(self, page):
         self.pages.setCurrentWidget(page)
-        idx = [self.migrate, self.connections, self.history, self.optimize].index(page)
+        idx = self.order.index(page)
         self.group.button(idx).setChecked(True)
         if page is self.history:
             self.history.reload()

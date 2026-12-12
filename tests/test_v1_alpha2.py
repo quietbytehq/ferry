@@ -307,3 +307,251 @@ def test_shared_names_are_refused_and_cloned_macs_warned():
     assert twice == {"web"} and checks[0].status == FAIL and "2 VMs on the source are called 'web'" in checks[0].detail
     assert "db, db-clone" in checks[1].detail
     assert identity_checks([b, c], [a, b, c], keep_mac=False) == (set(), [])
+
+
+# ====================================================================== GUI (desktops only; CI runners have no Qt)
+@pytest.fixture
+def qt(tmp_path, monkeypatch):
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError as e:
+        pytest.skip(f"Qt widgets not available: {e}")
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)     # a real box would wait for a click
+    return app
+
+
+class _Sig:
+    def connect(self, *a):
+        pass
+
+
+class _Task:
+    signals = type("S", (), {"stage": _Sig(), "log": _Sig(), "progress": _Sig()})()
+
+
+def _eps():
+    from ferry.config import Endpoint
+
+    return {"vc": Endpoint(name="vc", type="vmware", host="h", user="u"),
+            "px": Endpoint(name="px", type="proxmox", host="172.16.0.44", user="root@pam")}
+
+
+def _vm(name, mac="00:50:56:aa:00:01"):
+    from ferry.models import Disk, Firmware, Nic, OSFamily, VMSpec
+
+    return VMSpec(name, "vmware", 2, 1, 2048, Firmware.BIOS, OSFamily.LINUX, "ubuntu64Guest", "off", False,
+                  [Disk("Hard disk 1", 10 << 30, 5 << 30, "[ds] a/a.vmdk")], [Nic("n", mac, "VM Network")])
+
+
+def test_migrate_page_drops_answers_of_superseded_requests(qt, monkeypatch):
+    from ferry.gui import migrate_page, workers
+    from ferry.preflight import Check, PreflightResult
+
+    jobs = []
+    monkeypatch.setattr(workers, "start", lambda fn, *a, on_done=None, on_error=None, **k: jobs.append((fn, on_done)))
+    p = migrate_page.MigratePage()
+    p.set_endpoints(_eps())                              # starts reading the VM list
+    first = jobs[-1][1]
+    p._load_vms()                                        # the user pressed Refresh before the first answer came
+    second = jobs[-1][1]
+    second([_vm("new")])
+    first([_vm("old-a"), _vm("old-b")])                  # the slow first answer arrives last
+    assert [v.name for v in p.vms] == ["new"]
+
+    p.vm_table.selectRow(0)
+    p._goto(1)
+    p._show_dest(("proxmox", [], ["vmbr0"], [], "pve1"))
+    p._goto(2)                                           # runs the checks
+    passed = (p.spec, PreflightResult([Check("x", "ok", "fine")]))
+    check_answer = jobs[-1][1]
+    p._goto(0)                                           # the user went back to pick another VM
+    check_answer(passed)
+    assert p.checks_passed is False                      # a late "all passed" must not count for the next choice
+    p._goto(2)
+    jobs[-1][1](passed)
+    assert p.checks_passed is True
+
+
+def test_migrate_page_refuses_a_name_two_vms_share(qt, monkeypatch):
+    from ferry.gui import migrate_page, workers
+
+    jobs = []
+    monkeypatch.setattr(workers, "start", lambda fn, *a, on_done=None, on_error=None, **k: jobs.append((fn, a, on_done)))
+    p = migrate_page.MigratePage()
+    p.set_endpoints(_eps())
+    jobs[-1][2]([_vm("web"), _vm("web", "00:50:56:aa:00:02"), _vm("db")])
+    assert "more than one VM" in p.vm_table.item(1, 8).text()
+    p.vm_table.selectRow(1)
+    p._goto(1)
+    n = len(jobs)
+    p._goto(2)
+    assert len(jobs) == n and not p.checks_passed        # no check job was started for the ambiguous name
+    assert "share this name" in p.check_banner.text()
+
+
+def test_batch_summary_counts_vms_left_out_at_the_checks(qt, monkeypatch):
+    from ferry.gui import migrate_page, workers
+    from ferry.preflight import Check, PreflightResult
+
+    monkeypatch.setattr(workers, "start", lambda *a, **k: _Task())
+    p = migrate_page.MigratePage()
+    p.set_endpoints(_eps())
+    p._show_vms([_vm("a"), _vm("b", "00:50:56:aa:00:02"), _vm("c", "00:50:56:aa:00:03")])
+    p.vm_table.selectAll()
+    p._goto(1)
+    p._goto(2)
+    ok, bad = PreflightResult([Check("x", "ok", "")]), PreflightResult([Check("x", "fail", "no space")])
+    p._gens["checks"] += 0
+    p._batch_checks_done(([("a", p.vms[0], ok), ("b", p.vms[1], bad), ("c", p.vms[2], ok)], None))
+    assert p.batch_ok == ["a", "c"] and p._skipped == ["b"]
+    p._run_next = lambda: None
+    assert p._start() is True
+    p.results = [("a", "success", ""), ("c", "success", "")]
+    p._batch_finished()
+    assert "2 of 3 VMs migrated" in p.run_banner.text() and "Left out at the checks: b" in p.run_banner.text()
+
+
+def test_home_page_numbers_and_first_run(qt, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry.gui import home
+
+    assert home.connection_summary({}) == ("0", "none yet")
+    assert home.connection_summary(_eps()) == ("2", "1 Proxmox · 1 VMware")
+    h = home.HomePage()
+    assert not h.a_migrate.btn.isEnabled() and "Start by adding" in h.banner.text()
+    seen = []
+    h.go.connect(seen.append)
+    h.set_endpoints(_eps())
+    assert h.a_migrate.btn.isEnabled() and h.a_opt.btn.isEnabled() and h.banner.isHidden()
+    h.a_opt.btn.click()
+    assert seen == ["optimize"]
+    h.set_audit({"cluster": "px", "vms": 17, "need": 4, "could": 2})
+    assert h.opt.value.text() == "4" and "17 VMs on px" in h.opt.line.text()
+    assert h.hist.value.text() == "0"
+
+
+def test_main_window_opens_on_home_with_five_pages(qt, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry.gui import app, workers
+
+    monkeypatch.setattr(workers, "start", lambda *a, **k: _Task())
+    w = app.MainWindow()
+    assert w.pages.count() == 5 and w.pages.currentWidget() is w.home
+    w.home.go.emit("history")
+    assert w.pages.currentWidget() is w.history and w.group.button(3).isChecked()
+
+
+def _queue_dialog(qt, monkeypatch, infos_for):
+    from ferry.audit import audit_vm
+    from ferry.gui import fixqueue, workers
+
+    started = []
+    monkeypatch.setattr(workers, "start", lambda fn, *a, on_done=None, on_error=None, **k: (started.append((fn, a, on_done, on_error)), _Task())[1])
+    audits = [audit_vm("pve3", 134, "running", WIN_CFG, 48), audit_vm("pve4", 140, "running", LNX_CFG, 48),
+              audit_vm("pve1", 150, "running", dict(WIN_CFG, name="silent"), 48)]
+    d = fixqueue.FixQueueDialog(None, _eps()["px"], audits)
+    assert started[0][0] is fixqueue.job_queue_read and started[0][1][1] == [("pve3", 134), ("pve4", 140), ("pve1", 150)]
+    d._have_infos(infos_for)
+    return d, started
+
+
+QUEUE_INFOS = {
+    134: _info(WIN_CFG, backups=[("PBS", "pbs")]),
+    140: {"cfg": LNX_CFG, "status": "running", "agent": True, "os": "Linux", "temp_disk": False, "network_retry": None,
+          "linux_probe": PROBE_OK, "backups": [("PBS", "pbs"), ("local", "dir")]},
+    150: _info(dict(WIN_CFG, name="silent"), driver_facts=None, agent=False, backups=[("PBS", "pbs")]),
+}
+
+
+def test_queue_starts_empty_and_names_every_vm_before_it_changes_anything(qt, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
+    d, started = _queue_dialog(qt, monkeypatch, QUEUE_INFOS)
+    assert d.go_btn.text() == "Fix 0 VMs…" and not d.go_btn.isEnabled()          # nothing is ticked for the user
+    assert d.backup.isChecked() and d.backup_to.currentText() == "PBS"            # the storage every node has
+    assert "left out" in d.table.item(2, 3).text() and not (d.table.item(2, 0).flags() & Qt.ItemIsUserCheckable)
+    d._tick_all()
+    assert d.go_btn.text() == "Fix 2 VMs…"
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a, **k: (asked.append(text), QMessageBox.No)[1])
+    d._start()
+    assert "clone (ID 134) on node pve3" in asked[0] and "koha (ID 140) on node pve4" in asked[0] and "PBS" in asked[0]
+    assert "silent" not in asked[0]
+    assert len(started) == 1 and not d.busy                                       # "No": nothing was started
+
+
+def test_queue_runs_one_vm_at_a_time_and_stops_at_a_failure(qt, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry.gui import fixqueue
+
+    d, started = _queue_dialog(qt, monkeypatch, QUEUE_INFOS)
+    d._tick_all()
+    d._start()
+    assert d.busy and len(started) == 2                       # only the first VM is running
+    fn, args, on_done, _ = started[1]
+    assert fn is fixqueue.job_queue_fix and args[1:4] == ("pve3", 134, "clone")
+    assert args[4].fixes == {"disks", "nics", "tempdisk"} and args[4].backup_storage == "PBS" and args[5] == WIN_CFG
+    d.reject()
+    assert d.busy                                             # can't be closed in the middle of a VM
+    on_done({"vm": "clone", "vmid": 134, "node": "pve3", "result": "failed", "error": "Windows didn't come back"})
+    assert len(started) == 2 and not d.busy                   # the Linux VM after it was not started
+    assert [r["result"] for r in d.reps] == ["failed", "not started"]
+    assert "0 of 2 VMs done" in d.banner.text() and "Not started: koha" in d.banner.text()
+    html = open(d._report, encoding="utf-8").read()
+    assert "Fix queue report" in html and "Windows didn&#x27;t come back" in html
+
+
+def test_queue_goes_on_when_told_to_and_can_be_stopped_between_vms(qt, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    d, started = _queue_dialog(qt, monkeypatch, QUEUE_INFOS)
+    d._tick_all()
+    d.halt.setChecked(False)
+    d._start()
+    started[1][2]({"vm": "clone", "vmid": 134, "node": "pve3", "result": "failed", "error": "x"})
+    assert len(started) == 3 and started[2][1][2] == 140      # carried on with the next VM
+    started[2][2]({"vm": "koha", "vmid": 140, "node": "pve4", "result": "success"})
+    assert not d.busy and "1 of 2 VMs done" in d.banner.text()
+
+    d2, st2 = _queue_dialog(qt, monkeypatch, QUEUE_INFOS)
+    d2._tick_all()
+    d2._start()
+    d2._ask_stop()
+    st2[1][2]({"vm": "clone", "vmid": 134, "node": "pve3", "result": "success"})
+    assert len(st2) == 2 and [r["result"] for r in d2.reps] == ["success", "not started"]
+
+
+def test_fix_dialog_linux_and_dry_run(qt, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry.gui import fixdialog, workers
+
+    started = []
+    monkeypatch.setattr(workers, "start", lambda fn, *a, on_done=None, on_error=None, **k: (started.append((fn, a, on_done)), _Task())[1])
+    a = audit_vm("pve4", 140, "running", LNX_CFG, 48)
+    d = fixdialog.FixDialog(None, _eps()["px"], a, False)
+    base = {"cfg": LNX_CFG, "status": "running", "node": "pve4", "backups": [], "pending": [], "prepared": False,
+            "agent": True, "os": "Linux"}
+    d._inspected(dict(base, drivers=False, linux_probe="FERRYLNX kernel=5.14 scsi=missing net=yes fstab=0"))
+    assert not d.apply_btn.isEnabled() and d.dry_btn.isEnabled()
+    assert "dracut" in d.drv_text.text() and d.auto_box.isHidden() and d.prep_btn.isHidden() and d.keep_ip.isHidden()
+    d.boxes["disks"].setChecked(False)                       # the network card alone needs no start-up image proof
+    assert d.apply_btn.isEnabled()
+    d.boxes["disks"].setChecked(True)
+    d._inspected(dict(base, drivers=True, linux_probe=PROBE_OK))
+    assert d.apply_btn.isEnabled() and "Check inside the running Linux" in d.preview.toPlainText()
+    seen = []
+    d.changed.connect(lambda: seen.append(1))
+    d._dry()
+    fn, args, on_done = started[-1]
+    assert fn is fixdialog.job_dry and args[2] == 140 and args[4] == LNX_CFG
+    on_done(fixer.dry_run(LinuxPVE(LNX_CFG), 140, d._opts(), Events()))
+    assert seen == [] and "real run would go ahead" in d.banner.text()      # a dry run is not a change
+    assert d.save_btn.isVisibleTo(d) and "Dry run: nothing was changed" in d._report_html

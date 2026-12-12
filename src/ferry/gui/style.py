@@ -52,6 +52,8 @@ QMenu::item:selected {{ background: {TEAL_SOFT}; color: {TEXT}; }}
 #sidebar QLabel {{ color: white; }}
 #appname {{ font-size: 17pt; font-weight: 700; color: white; }}
 #tagline {{ color: #8DB4C9; font-size: 9pt; }}
+#sidebar #stagepill {{ color: #0B2E4A; background: #7FD6D2; border-radius: 7px; padding: 1px 7px; font-size: 7.5pt;
+                      font-weight: 800; letter-spacing: 1px; }}
 #navcaption {{ color: #6F93A8; font-size: 8pt; font-weight: 700; letter-spacing: 1px; padding-left: 14px; }}
 #navbtn {{
     color: #C9DDE9; background: transparent; border: none; border-left: 3px solid transparent; text-align: left;

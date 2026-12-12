@@ -285,7 +285,11 @@ def recommended_fixes(a: VMAudit, cfg: dict) -> list[str]:
     if any(s.endswith(" cache") and v == BAD for s, v in st.items()):
         out.append("cache")
     # discard on the disks the 'disks' fix doesn't move (it turns discard on for the ones it moves)
-    if any(s.endswith(" discard") and v == WARN and not re.match(r"(ide|sata)\d", s[5:]) for s, v in st.items()):
+    from .winopt import TEMP_SLOT, ferry_temp_disk
+
+    temp = f"Disk {TEMP_SLOT} discard" if ferry_temp_disk(cfg) else ""     # Ferry's own disk is removed, not tuned
+    if any(s.endswith(" discard") and v == WARN and s != temp and not re.match(r"(ide|sata)\d", s[5:])
+           for s, v in st.items()):
         out.append("discard")
     if st.get("CPU type") in (WARN, BAD):
         out.append("cpu")

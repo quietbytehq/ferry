@@ -307,6 +307,8 @@ def driver_proof(info: dict, fixes) -> tuple[bool | None, str]:
             return False, str(e)
     if info.get("linux_error"):
         return False, info["linux_error"]
+    if info.get("drivers") is not None:             # facts without detail: the overall answer stands
+        return bool(info["drivers"]), str(info.get("drivers_detail") or "")
     return None, ""
 
 
