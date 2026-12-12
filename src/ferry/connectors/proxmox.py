@@ -22,24 +22,74 @@ from .base import Connector, StoragePool
 API_TIMEOUT = 60
 
 
+def make_api(ep: Endpoint, pin: str | None) -> ProxmoxAPI:
+    """The API client. With a pin (self-signed host the user approved), every connection, the password login
+    included, must present exactly that certificate (audit H1)."""
+    port = ep.port or 8006
+    if ep.auth == "token":
+        if not ep.token_id or "!" not in ep.token_id:
+            raise ValueError("API token id must look like user@realm!tokenname")
+        tuser, _, tname = ep.token_id.partition("!")
+        api = ProxmoxAPI(ep.host, user=tuser, token_name=tname, token_value=ep.password(), port=port,
+                         verify_ssl=ep.verify_ssl, timeout=API_TIMEOUT)
+        if pin:
+            from ..trust import pinned_adapter
+
+            api._store["session"].mount("https://", pinned_adapter(pin))
+        return api
+    if not pin:
+        return ProxmoxAPI(ep.host, user=ep.user, password=ep.password(), port=port, verify_ssl=ep.verify_ssl,
+                          timeout=API_TIMEOUT)
+    from proxmoxer.backends import https as pve_https
+
+    from ..trust import pinned_adapter, pinned_session
+
+    class PinnedTicketAuth(pve_https.ProxmoxHTTPAuth):
+        """proxmoxer logs in with a bare requests.post (no session to pin), so the login is redone here over a
+        pinned session: the password and later the ticket never leave on an unchecked connection."""
+
+        def __init__(self, username, password, base_url, timeout):
+            pve_https.ProxmoxHTTPAuthBase.__init__(self, timeout=timeout, verify_ssl=False)
+            self.base_url, self.username, self.pve_auth_ticket = base_url, username, ""
+            self._http = pinned_session(pin)
+            self._get_new_tokens(password=password)
+
+        def _get_new_tokens(self, password=None, otp=None, otptype=None):
+            r = self._http.post(self.base_url + "/access/ticket", timeout=self.timeout,
+                                data={"username": self.username, "password": password or self.pve_auth_ticket})
+            if r.status_code != 200:
+                raise pve_https.AuthenticationError(
+                    f"Couldn't authenticate user: {self.username} to {self.base_url}/access/ticket code: {r.status_code}")
+            data = r.json()["data"]
+            if data.get("NeedTFA") is not None:
+                raise pve_https.AuthenticationError(
+                    "This account needs two-factor authentication: use an API token for Ferry instead")
+            self.birth_time = time.monotonic()
+            self.pve_auth_ticket, self.csrf_prevention_token = data["ticket"], data["CSRFPreventionToken"]
+
+    # built with a placeholder token so proxmoxer opens no connection of its own; the real login is PinnedTicketAuth
+    api = ProxmoxAPI(ep.host, user=ep.user, token_name="-", token_value="-", port=port, verify_ssl=False,
+                     timeout=API_TIMEOUT)
+    sess = api._store["session"]
+    sess.mount("https://", pinned_adapter(pin))
+    auth = PinnedTicketAuth(ep.user, ep.password(), api._backend.get_base_url(), API_TIMEOUT)
+    api._backend.auth = auth
+    sess.auth = auth
+    return api
+
+
 class ProxmoxConnector(Connector):
     platform = "proxmox"
 
     def __init__(self, ep: Endpoint):
         self.ep = ep
+        pin = None
         if not ep.verify_ssl:
             from ..trust import check_tls
 
-            check_tls(ep.host, ep.port or 8006)  # approved certificate only: the secret is never sent to an impostor
-        if ep.auth == "token":
-            if not ep.token_id or "!" not in ep.token_id:
-                raise ValueError("API token id must look like user@realm!tokenname")
-            tuser, _, tname = ep.token_id.partition("!")
-            self.api = ProxmoxAPI(ep.host, user=tuser, token_name=tname, token_value=ep.password(),
-                                  port=ep.port or 8006, verify_ssl=ep.verify_ssl, timeout=API_TIMEOUT)
-        else:
-            self.api = ProxmoxAPI(ep.host, user=ep.user, password=ep.password(), port=ep.port or 8006,
-                                  verify_ssl=ep.verify_ssl, timeout=API_TIMEOUT)
+            # approved certificate only; the same fingerprint is then enforced on every API connection below
+            pin = check_tls(ep.host, ep.port or 8006)["fingerprint"]
+        self.api = make_api(ep, pin)
         self.version = self.api.version.get().get("version", "?")
         self._ssh: SSH | None = None
         self._ssh_host = ep.host

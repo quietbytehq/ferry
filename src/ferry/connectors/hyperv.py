@@ -23,6 +23,26 @@ def ps_str(s: str) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
 
+def pin_winrm(session, fingerprint: str) -> None:
+    """Make every HTTPS connection of this WinRM session present exactly the approved certificate (audit H1).
+    pywinrm builds its HTTP session lazily and again after a close, so the pin is added wherever one is built."""
+    from ..trust import pinned_adapter
+
+    t = session.protocol.transport
+    build = t.build_session
+
+    def pinned_build():
+        s = build()
+        if not getattr(s, "_ferry_pinned", False):
+            s.mount("https://", pinned_adapter(fingerprint))
+            s._ferry_pinned = True
+        return s
+
+    if t.session is not None:
+        t.close_session()
+    t.build_session = pinned_build
+
+
 class HyperVConnector(Connector):
     platform = "hyperv"
 
@@ -30,10 +50,11 @@ class HyperVConnector(Connector):
         self.ep = ep
         self._pw = ep.password()
         scheme = "https" if (ep.port or 5985) == 5986 else "http"
+        pin = None
         if scheme == "https" and not ep.verify_ssl:
             from ..trust import check_tls
 
-            check_tls(ep.host, ep.port)
+            pin = check_tls(ep.host, ep.port)["fingerprint"]
         self.session = winrm.Session(
             f"{scheme}://{ep.host}:{ep.port or 5985}/wsman",
             auth=(ep.user, self._pw),
@@ -42,6 +63,8 @@ class HyperVConnector(Connector):
             operation_timeout_sec=60,
             read_timeout_sec=90,
         )
+        if pin:
+            pin_winrm(self.session, pin)
         self.version = self.ps("(Get-CimInstance Win32_OperatingSystem).Caption").strip()
         self._smb = False
 

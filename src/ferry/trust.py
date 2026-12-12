@@ -121,6 +121,50 @@ def check_tls(host: str, port: int, legacy: bool = False) -> dict:
     return saved
 
 
+# ---------------------------------------------------------------- pinning on the real connection
+def hex_fingerprint(fp: str) -> str:
+    """'AA:BB:…' as the bare lowercase hex that urllib3 and pyVmomi take."""
+    return fp.replace(":", "").lower()
+
+
+def pinned_adapter(fingerprint: str, legacy: bool = False):
+    """A requests adapter whose every connection must present exactly the approved certificate.
+
+    check_tls() alone looks at the certificate on a separate connection; this checks it on the connection that
+    carries the password, the token and the data (audit H1). CA verification is off on purpose: the pin is
+    stricter, and these hosts are self-signed."""
+    from requests.adapters import HTTPAdapter
+
+    pin = hex_fingerprint(fingerprint)
+
+    class PinnedAdapter(HTTPAdapter):
+        def init_poolmanager(self, connections, maxsize, block=False, **kw):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            tune_ciphers(ctx, legacy)
+            kw.update(ssl_context=ctx, assert_fingerprint=pin, assert_hostname=False)
+            return super().init_poolmanager(connections, maxsize, block, **kw)
+
+        def proxy_manager_for(self, *a, **kw):   # a proxy would end the TLS session somewhere else
+            raise RuntimeError("Pinned connections don't go through a proxy")
+
+        def send(self, request, **kw):
+            kw["verify"] = False                 # the fingerprint check replaces it; see init_poolmanager
+            return super().send(request, **kw)
+
+    return PinnedAdapter()
+
+
+def pinned_session(fingerprint: str, legacy: bool = False):
+    import requests
+
+    s = requests.Session()
+    s.trust_env = False
+    s.mount("https://", pinned_adapter(fingerprint, legacy))
+    return s
+
+
 # ---------------------------------------------------------------- SSH
 def ssh_host_entry(host: str, port: int) -> str:
     return host if int(port) == 22 else f"[{host}]:{port}"

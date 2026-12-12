@@ -61,18 +61,22 @@ class VMwareConnector(Connector):
 
     def __init__(self, ep: Endpoint):
         self.ep = ep
-        self.spki = None
+        self.spki = self.pin = None
         if not ep.verify_ssl or ep.legacy_tls:
-            from ..trust import check_tls
+            from ..trust import check_tls, hex_fingerprint
 
             # old hosts can't be verified the normal way: pin the certificate the user approved
-            self.spki = check_tls(ep.host, ep.port or 443, legacy=ep.legacy_tls).get("spki")
+            saved = check_tls(ep.host, ep.port or 443, legacy=ep.legacy_tls)
+            self.spki, self.pin = saved.get("spki"), saved["fingerprint"]
         self.si = SmartConnect(
             host=ep.host,
             user=ep.user,
             pwd=ep.password(),
             port=ep.port or 443,
             sslContext=ssl_context(ep.verify_ssl, ep.legacy_tls),
+            # pyVmomi compares this with the certificate of the login connection itself, before it sends the
+            # password (audit H1)
+            thumbprint=hex_fingerprint(self.pin) if self.pin else None,
         )
         self.content = self.si.RetrieveContent()
         about = self.content.about
@@ -238,7 +242,12 @@ class VMwareConnector(Connector):
                 return super().init_poolmanager(*a, **kw)
 
         s = requests.Session()
-        s.mount("https://", _TLS(ssl_context(self.ep.verify_ssl, self.ep.legacy_tls)))
+        if self.pin:
+            from ..trust import pinned_adapter
+
+            s.mount("https://", pinned_adapter(self.pin, self.ep.legacy_tls))   # same certificate as the login
+        else:
+            s.mount("https://", _TLS(ssl_context(self.ep.verify_ssl, self.ep.legacy_tls)))
         r = s.get(self.disk_url(disk), auth=(self.ep.user, self.ep.password()), stream=True, timeout=(30, 300),
                   verify=self.ep.verify_ssl and not self.ep.legacy_tls)
         try:
