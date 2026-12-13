@@ -421,7 +421,12 @@ def test_batch_summary_counts_vms_left_out_at_the_checks(qt, monkeypatch):
 
 def test_home_page_numbers_and_first_run(qt, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry import migrate
     from ferry.gui import home
+
+    # the history folder is fixed when ferry.migrate is imported: point it at an empty one, or the test would
+    # count the real migrations of whoever runs it
+    monkeypatch.setattr(migrate, "REPORT_DIR", tmp_path / "reports")
 
     assert home.connection_summary({}) == ("0", "none yet")
     assert home.connection_summary(_eps()) == ("2", "1 Proxmox · 1 VMware")
@@ -436,11 +441,20 @@ def test_home_page_numbers_and_first_run(qt, tmp_path, monkeypatch):
     h.set_audit({"cluster": "px", "vms": 17, "need": 4, "could": 2})
     assert h.opt.value.text() == "4" and "17 VMs on px" in h.opt.line.text()
     assert h.hist.value.text() == "0"
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "20261203T101500-fileserver02.json").write_text(
+        '{"vm": "fileserver02", "result": "success", "started": "2026-12-03 10:15:00"}')
+    (tmp_path / "reports" / "20261204T090000-broken.json").write_text("{not json")
+    h.refresh()
+    assert h.hist.value.text() == "2" and "fileserver02, success, 2026-12-03" in h.hist.line.text()
 
 
 def test_main_window_opens_on_home_with_five_pages(qt, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from ferry import migrate
     from ferry.gui import app, workers
+
+    monkeypatch.setattr(migrate, "REPORT_DIR", tmp_path / "reports")
 
     monkeypatch.setattr(workers, "start", lambda *a, **k: _Task())
     w = app.MainWindow()
