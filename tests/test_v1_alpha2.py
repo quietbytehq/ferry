@@ -596,3 +596,25 @@ def test_queue_job_hands_back_the_failed_runs_own_record(monkeypatch, tmp_path):
     # stopped before any log existed (the preview no longer matches): a small record, never an older run's
     rep2 = fixqueue.job_queue_fix(None, "pve4", 134, "clone", opts(fixes={"disks"}), dict(WIN_CFG, cores=9), events=Events())
     assert rep2["result"] == "failed" and "changed since you looked" in rep2["error"] and "before" not in rep2
+
+
+def test_a_job_outlives_a_closed_window_without_failing(qt):
+    """Closing Ferry while a job still waits on a server must not turn into an error inside the job."""
+    from ferry.gui import workers
+
+    class Gone:
+        def emit(self, *a):
+            raise RuntimeError("Signal source has been deleted")
+
+    assert workers.tell(Gone(), "x") is False
+    ev = workers.QtEvents(type("S", (), {"log": Gone(), "stage": Gone(), "progress": Gone()})())
+    ev.log("still working")
+    ev.stage("Backing up")
+    ev.progress("disk", 1, 2)                       # none of these raise
+
+    t = workers.Task(lambda: 42)
+    t.signals = type("S", (), {"done": Gone(), "error": Gone(), "trust": Gone()})()
+    t.run()                                         # the answer has nowhere to go; that is not an error
+    bad = workers.Task(lambda: 1 / 0)
+    bad.signals = t.signals
+    bad.run()

@@ -19,19 +19,29 @@ class Signals(QObject):
     progress = Signal(str, object, object)   # object: byte counts exceed 32-bit ints
 
 
+def tell(signal, *args) -> bool:
+    """Emit, unless the window that listens is gone (the app was closed while a job was still waiting on a
+    server). A job must never fail, or roll a change back, because nobody is left to hear its progress."""
+    try:
+        signal.emit(*args)
+        return True
+    except RuntimeError:                     # "Signal source has been deleted"
+        return False
+
+
 class QtEvents(Events):
     def __init__(self, signals: Signals):
         self.s = signals
         self.cancel_flag = threading.Event()
 
     def log(self, message, level="info"):
-        self.s.log.emit(message, level)
+        tell(self.s.log, message, level)
 
     def stage(self, text):
-        self.s.stage.emit(text)
+        tell(self.s.stage, text)
 
     def progress(self, label, done, total):
-        self.s.progress.emit(label, done, total)
+        tell(self.s.progress, label, done, total)
 
     def is_cancelled(self):
         return self.cancel_flag.is_set()
@@ -54,12 +64,12 @@ class Task(QRunnable):
 
         try:
             res = self.fn(*self.args, events=self.events) if self.events else self.fn(*self.args)
-            self.signals.done.emit(res)
+            tell(self.signals.done, res)
         except TrustError as e:
-            self.signals.trust.emit(e)
+            tell(self.signals.trust, e)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            self.signals.error.emit(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+            tell(self.signals.error, f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
         finally:
             Task._alive.discard(self)
 
