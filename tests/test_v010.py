@@ -65,7 +65,8 @@ def page(tmp_path, monkeypatch):
 
 
 def test_sources_are_only_platforms_ferry_can_migrate_from(page):
-    assert [page.src_combo.itemData(i) for i in range(page.src_combo.count())] == ["vc"]
+    # VMware, and since 1.0 alpha 3 Proxmox (its VMs go to Hyper-V); Hyper-V is not a source
+    assert [page.src_combo.itemData(i) for i in range(page.src_combo.count())] == ["vc", "px"]
     assert {page.dst_combo.itemData(i) for i in range(page.dst_combo.count())} == {"px", "hv"}
 
 

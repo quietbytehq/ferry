@@ -106,6 +106,7 @@ Part of the pre-flight checks, read-only. Ferry never changes your hosts. For th
 
 ### New in 1.0 alpha
 
+- **Proxmox as a source (alpha 3):** a Proxmox VM can be migrated to Hyper-V. Its disks are read on the VM's node through a read-only NBD export (`qemu-nbd`, any of qcow2, raw, VMDK, LVM, LVM-thin, ZFS), streamed through this computer and verified with SHA-256 like every other migration. The VM on Proxmox is not changed or deleted; it is shut down for the copy and stays there as the way back. Not yet: Ceph and iSCSI storages, containers, VMware as a destination. Windows starts its new network card on DHCP, so Ferry reads the static IP settings before the shutdown and lists them in the result.
 - **Home page** with where things stand and where to start.
 - **Fix several VMs:** on the Optimize page, tick VMs and Ferry makes the default changes one VM after another: backup first, each VM checked before the next begins, one report at the end. Nothing is ticked for you, and one confirmation names every VM and its node.
 - **Dry run** in *Fix this VM*: every check of a real run, and what would change, without changing anything.

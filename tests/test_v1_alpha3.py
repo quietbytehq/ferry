@@ -569,3 +569,85 @@ def test_real_qemu_nbd_serves_qcow2_raw_and_vmdk_and_respects_locks(tmp_path):
         w.kill()
         w.wait()
     assert not [x for x in os.listdir(tmp_path) if x.startswith("ferry-nbd")]
+
+
+# ====================================================================== GUI (desktops only; CI runners have no Qt)
+@pytest.fixture
+def qt(tmp_path, monkeypatch):
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError as e:
+        pytest.skip(f"Qt widgets not available: {e}")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    return app
+
+
+def _eps():
+    return {"vc": Endpoint(name="vc", type="vmware", host="h", user="u"),
+            "px": Endpoint(name="px", type="proxmox", host="172.16.0.44", user="root@pam"),
+            "hv": Endpoint(name="hv", type="hyperv", host="10.0.0.9", user="admin")}
+
+
+def test_migrate_page_takes_a_proxmox_vm_to_hyperv_and_names_it_before_starting(qt, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from ferry.gui import migrate_page, workers
+    from ferry.preflight import Check, PreflightResult
+
+    jobs = []
+    monkeypatch.setattr(workers, "start", lambda fn, *a, on_done=None, on_error=None, **k: jobs.append((fn, a, on_done)))
+    p = migrate_page.MigratePage()
+    p.set_endpoints(_eps())
+    assert migrate_page.SOURCE_TYPES == ("vmware", "esxssh", "proxmox")
+    p.dst_combo.setCurrentIndex(p.dst_combo.findData("px"))          # left over from a VMware migration
+    p.src_combo.setCurrentIndex(p.src_combo.findData("px"))
+    assert p.dst_combo.currentData() == "hv"                          # Proxmox -> Proxmox isn't a route: Hyper-V was chosen
+    assert jobs[-1][0] is migrate_page.job_list_vms and jobs[-1][1][0].name == "px"
+    spec = pvesource.spec_from_config("pve4", 117, "running", WIN)
+    jobs[-1][2]([spec])
+    assert p.vm_table.item(0, 0).text() == "StdDomain" and p.vm_table.item(0, 8).text() == "VM 117 on pve4"
+    p.vm_table.selectRow(0)
+    p._goto(1)
+    p._show_dest(("hyperv", [StoragePool("D:", 4096 * GiB, 2048 * GiB, "ntfs")], ["LAN"], [], None))
+    assert p._route_ok() and "not changed or deleted" in p.verify_note.text()
+    p.shutdown.setChecked(True)
+    p._goto(2)
+    jobs[-1][2]((spec, PreflightResult([Check("x", "ok", "fine")])))
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text, *a, **k: (asked.append(text), QMessageBox.No)[1])
+    n = len(jobs)
+    assert not p._start()
+    assert "StdDomain: VM 117 on node pve4" in asked[0] and "shut down on Proxmox first" in asked[0]
+    assert "not changed or deleted" in asked[0] and len(jobs) == n   # "No": nothing was started
+
+
+def test_result_lists_what_the_user_has_to_do(qt, monkeypatch):
+    from ferry.gui import migrate_page, workers
+
+    monkeypatch.setattr(workers, "start", lambda *a, **k: None)
+    p = migrate_page.MigratePage()
+    p.set_endpoints(_eps())
+    rep = migrate.Report(vm="StdDomain", source="px", destination="hv:D:", started="2026-12-16T18:00:00+00:00",
+                         vmid="D:\\Hyper-V\\StdDomain", result="success", boot="passed: heartbeat OK",
+                         notes=["The VM on Proxmox (pve4/117) is unchanged and switched off.",
+                                "Static IP settings to enter again in the new VM: Ethernet: 172.16.0.75/21"])
+    p._migrate_done(rep)
+    text = p.run_banner.text()
+    assert "migrated as Hyper-V VM" in text and "• The VM on Proxmox (pve4/117)" in text and "172.16.0.75/21" in text
+
+
+def test_home_page_knows_the_new_route(qt):
+    from ferry.gui import home
+
+    h = home.HomePage()
+    h.set_endpoints({k: v for k, v in _eps().items() if k == "px"})
+    assert not h.a_migrate.btn.isEnabled() and "Hyper-V host for your Proxmox VMs" in h.banner.text()
+    h.set_endpoints({k: v for k, v in _eps().items() if k != "vc"})
+    assert h.a_migrate.btn.isEnabled() and h.banner.isHidden()        # Proxmox and Hyper-V alone make a route
+    assert home.NEW[0][0] == "Proxmox as a source"

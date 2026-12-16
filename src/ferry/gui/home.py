@@ -14,6 +14,8 @@ from .style import TEAL
 from .widgets import Banner, button, card, page_header, shadow, subhead
 
 NEW = [
+    ("Proxmox as a source", "A Proxmox VM can now move to Hyper-V. Its disks are read on the node through a read-only "
+                            "export; the VM on Proxmox is not changed or deleted."),
     ("Fix several VMs", "On the Optimize page, tick VMs and let Ferry make the default changes one after another, "
                         "with a backup first and one report at the end."),
     ("Dry run", "In 'Fix this VM', run every check of a real run and see what would happen. Nothing is changed."),
@@ -132,8 +134,9 @@ class HomePage(QWidget):
         for s in (self.conn, self.hist, self.opt):
             stats.addWidget(s, 1)
 
-        self.a_migrate = Action("migrate", "Migrate a VM", "Copy a VM from VMware to Proxmox or Hyper-V. Ferry checks "
-                                "space first and verifies every byte.", "Start a migration", primary=True)
+        self.a_migrate = Action("migrate", "Migrate a VM", "Copy a VM from VMware to Proxmox or Hyper-V, or from Proxmox "
+                                "to Hyper-V. Ferry checks space first and verifies every byte.", "Start a migration",
+                                primary=True)
         self.a_opt = Action("zap", "Check my Proxmox VMs", "A read-only look at every VM: what slows it down and what "
                             "to change. Nothing changes until you say so.", "Open Optimize")
         self.a_conn = Action("plug", "Connections", "Add or test your vCenter, ESXi, Proxmox and Hyper-V hosts.",
@@ -201,15 +204,18 @@ class HomePage(QWidget):
     def refresh(self):
         n, kinds = connection_summary(self._endpoints)
         self.conn.set(n, kinds)
-        has_src = any(e.type in ("vmware", "esxssh") for e in self._endpoints.values())
-        has_px = any(e.type == "proxmox" for e in self._endpoints.values())
-        has_dst = has_px or any(e.type == "hyperv" for e in self._endpoints.values())
+        types = {e.type for e in self._endpoints.values()}
+        has_px, has_hv = "proxmox" in types, "hyperv" in types
+        has_src = bool(types & {"vmware", "esxssh"}) or (has_px and has_hv)      # a Proxmox VM can go to Hyper-V
+        has_dst = has_px or has_hv
         if not self._endpoints:
-            self.banner.show_msg("info", "Start by adding your hypervisors on the Connections page: a VMware source and "
-                                         "a Proxmox or Hyper-V destination.")
+            self.banner.show_msg("info", "Start by adding your hypervisors on the Connections page: a VMware or Proxmox "
+                                         "source and a Proxmox or Hyper-V destination.")
         elif not (has_src and has_dst):
-            self.banner.show_msg("info", "To migrate, Ferry needs a VMware source and a Proxmox or Hyper-V destination. "
-                                         + ("Add a VMware connection." if not has_src else "Add a destination."))
+            self.banner.show_msg("info", "To migrate, Ferry needs a source and a destination: VMware to Proxmox or "
+                                         "Hyper-V, or Proxmox to Hyper-V. "
+                                         + ("Add a VMware connection, or a Hyper-V host for your Proxmox VMs."
+                                            if not has_src else "Add a destination."))
         else:
             self.banner.hide()
         self.a_migrate.btn.setEnabled(has_src and has_dst)

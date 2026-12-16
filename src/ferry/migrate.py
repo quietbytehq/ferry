@@ -227,6 +227,10 @@ def cpu_mem_checks(spec: VMSpec, cpus: int, mem_total: int, mem_free: int, where
 def plan(src, dst, vm_name: str, opt: Options) -> tuple[VMSpec, PreflightResult]:
     spec = src.get_vm(vm_name)
     pf = PreflightResult()
+    if src.platform == "proxmox" and spec.ident:
+        node, _, vmid = spec.ident.partition("/")
+        pf.add(Check("Source VM", OK, f"{spec.name}: VM {vmid} on node {node}. It is not changed or deleted; it stays on "
+                                      "Proxmox, switched off, as the way back"))
     pf.add(*source_checks(spec, opt.shutdown))
     if any(d.capacity_bytes % 512 for d in spec.disks):
         pf.add(Check("Disk sizes", FAIL, "a disk size is not a multiple of 512 bytes"))
@@ -387,9 +391,6 @@ def _plan_from_proxmox(src, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
 
     if not spec.ident:
         return True
-    node, vmid = pvesource.vmid_of(spec)
-    pf.add(Check("Source VM", OK, f"{spec.name}: VM {vmid} on node {node}. It is not changed or deleted; it stays on "
-                                  "Proxmox, switched off, as the way back"))
     checks = pvesource.node_checks(src, spec)
     pf.add(*checks)
     if any(c.status == FAIL for c in checks):

@@ -24,8 +24,9 @@ from .icons import icon
 from .textsafe import plain_tip
 from .widgets import Banner, Stepper, badge, card, cell, checks_table, fill_checks, page_header, set_icon, subhead, table
 
-SUPPORTED_ROUTES = {("vmware", "proxmox"), ("esxssh", "proxmox"), ("vmware", "hyperv"), ("esxssh", "hyperv")}
-SOURCE_TYPES = tuple(sorted({s for s, _ in SUPPORTED_ROUTES}))   # Proxmox / Hyper-V as a source: not built yet
+SUPPORTED_ROUTES = {("vmware", "proxmox"), ("esxssh", "proxmox"), ("vmware", "hyperv"), ("esxssh", "hyperv"),
+                    ("proxmox", "hyperv")}                       # a Proxmox VM to Hyper-V: since 1.0 alpha 3
+SOURCE_TYPES = tuple(s for s in ("vmware", "esxssh", "proxmox") if any(a == s for a, _ in SUPPORTED_ROUTES))
 STEPS = ["Choose VM", "Destination", "Checks", "Migrate"]
 
 
@@ -231,8 +232,8 @@ class MigratePage(QWidget):
         elif self.src_combo.count() == 0:
             self.vm_table.setRowCount(0)
             self.vms = []
-            self.choose_banner.show_msg("info", "Add a VMware connection (vCenter, ESXi or ESX 3.x) on the Connections page: "
-                                                "Ferry migrates from VMware to Proxmox and Hyper-V.")
+            self.choose_banner.show_msg("info", "Add a source on the Connections page: a VMware connection (vCenter, ESXi "
+                                                "or ESX 3.x), or a Proxmox cluster whose VMs go to Hyper-V.")
         elif not self.vms:
             self._load_vms()
 
@@ -244,6 +245,7 @@ class MigratePage(QWidget):
         self.vms = []
         self.choose_banner.show_msg("info", f"Reading the VM list from {name}…")
         self.refresh_btn.setEnabled(False)
+        self._pick_destination()
         cur = self._ticket("vms")
         self._ticket("checks")                 # checks of a VM from the previous list no longer count
         self.checks_passed = False
@@ -253,6 +255,20 @@ class MigratePage(QWidget):
     def _vms_error(self, e):
         self.refresh_btn.setEnabled(True)
         self.choose_banner.show_msg("fail", f"Could not read VMs. {e}")
+
+    def _pick_destination(self):
+        """Keep the chosen destination if this source can go there; else choose the first one it can."""
+        s = self.src_combo.currentData()
+        if s not in self.endpoints or self._route_ok():
+            return
+        for i in range(self.dst_combo.count()):
+            d = self.dst_combo.itemData(i)
+            if d in self.endpoints and (self.endpoints[s].type, self.endpoints[d].type) in SUPPORTED_ROUTES:
+                self.dst_combo.blockSignals(True)
+                self.dst_combo.setCurrentIndex(i)
+                self.dst_combo.blockSignals(False)
+                self.storage_combo.clear()          # read again for the new destination on the next step
+                return
 
     def _show_vms(self, vms):
         self.refresh_btn.setEnabled(True)
@@ -267,10 +283,12 @@ class MigratePage(QWidget):
             t.insertRow(i)
             notes = "; ".join((["name used by more than one VM: rename one first"] if names[vm.name] > 1 else [])
                               + (["has snapshots"] if vm.has_snapshots else []) + vm.warnings)
+            where = f"VM {vm.ident.partition('/')[2]} on {vm.ident.partition('/')[0]}" if vm.ident else ""
             vals = [cell(vm.name, data=i, bold=True), badge("running" if vm.power_state == "on" else ("off" if vm.power_state == "off" else vm.power_state),
                           "ok" if vm.power_state == "on" else "muted"), cell(vm.cpus),
                     cell(human(vm.memory_mb * 1024**2)), cell(vm.firmware.value.upper()), cell(len(vm.disks)),
-                    cell(human(vm.total_provisioned)), cell(human(vm.total_used)), (badge(notes, "warn") if notes else cell(""))]
+                    cell(human(vm.total_provisioned)), cell(human(vm.total_used)),
+                    (badge(notes, "warn") if notes else cell(where, MUTED))]
             for c, it in enumerate(vals):
                 t.setItem(i, c, it)
         self._filter(self.search.text())
@@ -534,7 +552,11 @@ class MigratePage(QWidget):
         self.keep_sockets.setVisible(is_px)
         self.limit_row.setVisible(is_px and src_t == "vmware")
         self.verify_conv.setVisible(is_hv)
-        if is_hv:
+        if is_hv and src_t == "proxmox":
+            note = ("Every disk is read on the VM's Proxmox node through a read-only export, streamed through this computer "
+                    "to the Hyper-V host over SMB, then converted to VHDX. The SHA-256 of what was read is compared with "
+                    "the VHDX content. The VM on Proxmox is not changed or deleted.")
+        elif is_hv:
             note = ("Every disk is streamed through this computer to the Hyper-V host over SMB, then Windows converts it to VHDX. "
                     "The SHA-256 of what was read from the source is compared with the file on the host and with the VHDX content.")
         elif src_t == "esxssh":
@@ -819,9 +841,18 @@ class MigratePage(QWidget):
                                     "new time, or untick 'Start later' to start now.")
             return
         what = f"'{names[0]}'" if len(names) == 1 else f"{len(names)} VMs, one after another,"
+        from_px = self.endpoints[self.src_combo.currentData()].type == "proxmox"
+        idents = {v.name: v.ident for v in self.batch if v.ident}
+        listed = "\n".join(f"•  {n}: VM {idents[n].partition('/')[2]} on node {idents[n].partition('/')[0]}"
+                           for n in names if n in idents)
         msg = (f"Migrate {what} to {dst} ({self.storage_combo.currentData()})"
                + (f", starting {when.toString('ddd d MMM, HH:mm')}" if when else "") + "?\n\n"
-               "A source VM must stay powered off while it is copied. The source itself is not changed."
+               + ((listed + "\n\n" if listed else "")
+                  + ("A VM that is running is shut down on Proxmox first. " if self.shutdown.isChecked() else "")
+                  + "Its disks are copied while it is off and a new VM is built on Hyper-V. The VM on Proxmox is not "
+                    "changed or deleted: it stays there, switched off."
+                  if from_px else
+                  "A source VM must stay powered off while it is copied. The source itself is not changed.")
                + ("\n\nKeep Ferry open and this computer awake until then." if when else "")
                + "\n\n" + DISCLAIMER)
         if QMessageBox.question(self, "Start migration", msg) != QMessageBox.Yes:
@@ -1066,6 +1097,9 @@ class MigratePage(QWidget):
             where = f"VM {rep.vmid}" if isinstance(rep.vmid, int) else f"Hyper-V VM in {rep.vmid}"
             extra = (" Next: in Windows run virtio-win-guest-tools.exe from the CD drive, then use 'Switch to VirtIO' on the History page."
                      if rep.virtio == "prepared" else "")
+            notes = getattr(rep, "notes", None) or []
+            if notes:
+                extra += "\n• " + "\n• ".join(notes)
             self.run_banner.show_msg("ok", f"{rep.vm} migrated as {where} and verified. Boot test: {rep.boot}.{extra}")
         elif rep.result == "boot failed":
             self.bar.setValue(1000)
