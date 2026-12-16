@@ -57,7 +57,9 @@ class VMSpec:
     has_snapshots: bool
     disks: list[Disk] = field(default_factory=list)
     nics: list[Nic] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)   # reasons this VM can't be migrated as it is
+    ident: str = ""            # the source's own id for the VM where names aren't unique, e.g. Proxmox "pve4/117"
+    notes: list[str] = field(default_factory=list)      # things the user should know; they don't stop a migration
 
     @property
     def total_provisioned(self) -> int:

@@ -5,6 +5,8 @@ Routes
   ESX 3.x/4.x over SSH      -> Proxmox : Ferry relays ESX `cat` -> node `dd`, hashing on the fly
   any VMware source         -> Hyper-V : Ferry relays into a .raw over SMB, adds a VHD footer,
                                          Windows converts it to VHDX, Ferry verifies the content
+  Proxmox VM                -> Hyper-V : the same relay; the disk is read on the VM's node through a
+                                         read-only NBD export (qcow2, raw, VMDK, LVM and ZFS alike)
 
 Every route: pre-flight checks first (nothing is changed until they pass),
 then per disk copy -> verify -> import/convert -> verify, then VM creation,
@@ -149,6 +151,9 @@ class Report:
     virtio: str = ""          # "", "prepared" (ISO + temp disk attached), "switched"
     options: dict = field(default_factory=dict)
     resumable: bool = False   # failed, but finished disks were kept: History offers Resume
+    source_ident: str = ""    # the source's own id of the VM (Proxmox: "node/vmid")
+    network: list = field(default_factory=list)   # static IP settings read inside the guest before the move
+    notes: list = field(default_factory=list)     # what the user has to do or know afterwards
 
     def save(self) -> Path:
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -228,6 +233,14 @@ def plan(src, dst, vm_name: str, opt: Options) -> tuple[VMSpec, PreflightResult]
     bad_macs = [n.mac for n in spec.nics if n.mac and not valid_mac(n.mac)]
     if bad_macs and opt.keep_mac:
         pf.add(Check("MAC addresses", WARN, f"not a valid MAC, a new one will be generated: {', '.join(bad_macs)[:120]}"))
+    for note in spec.notes:
+        pf.add(Check("Good to know", WARN, note))
+    if src.platform == "proxmox":
+        if dst.platform != "hyperv":
+            pf.add(Check("Destination", FAIL, "a Proxmox VM can be migrated to Hyper-V for now"))
+            return spec, pf
+        if not _plan_from_proxmox(src, spec, opt, pf):
+            return spec, pf
     if dst.platform == "proxmox":
         _plan_proxmox(src, dst, spec, opt, pf)
     elif dst.platform == "hyperv":
@@ -368,6 +381,35 @@ def _plan_proxmox(src, dst, spec: VMSpec, opt: Options, pf: PreflightResult) -> 
         _plan_windows(dst, spec, opt, pf)
 
 
+def _plan_from_proxmox(src, spec: VMSpec, opt: Options, pf: PreflightResult) -> bool:
+    """Source-side checks for a Proxmox VM (all read-only). False when the node can't be reached at all."""
+    from . import pvesource
+
+    if not spec.ident:
+        return True
+    node, vmid = pvesource.vmid_of(spec)
+    pf.add(Check("Source VM", OK, f"{spec.name}: VM {vmid} on node {node}. It is not changed or deleted; it stays on "
+                                  "Proxmox, switched off, as the way back"))
+    checks = pvesource.node_checks(src, spec)
+    pf.add(*checks)
+    if any(c.status == FAIL for c in checks):
+        return False
+    gen = hv_layout(spec, opt)[0]
+    pf.add(*pvesource.guest_checks(src, spec, gen))
+    if spec.os_family == OSFamily.WINDOWS and spec.nics:
+        pf.add(Check("Network settings inside Windows", WARN,
+                     "the network card is a new device on Hyper-V, so Windows starts it on DHCP. Ferry reads the static "
+                     "IP settings before the shutdown and lists them in the result for you to enter again"
+                     if spec.power_state == "on" else
+                     "the network card is a new device on Hyper-V, so Windows starts it on DHCP. The VM is off, so Ferry "
+                     "can't read its static IP settings: note them yourself before you migrate"))
+    elif spec.os_family == OSFamily.LINUX and spec.nics:
+        pf.add(Check("Network settings inside Linux", WARN,
+                     "the network card gets a new name on Hyper-V (usually eth0). If the network setup names the old "
+                     "card (ens18, enp6s18), change it on the VM's console after the first start"))
+    return True
+
+
 def _fmt(dst, opt: Options) -> str:
     auto = dst.disk_format(opt.storage)
     return "raw" if (auto == "qcow2" and opt.disk_format == "raw") else auto
@@ -491,10 +533,27 @@ def run(src, dst, vm_name: str, opt: Options, ev: Events | None = None) -> Repor
     if not pf.passed:
         rep.result, rep.error, rep.finished = "aborted", "pre-flight checks failed", _now()
         return rep
+    we_stopped = False
+    rep.source_ident = spec.ident
     try:
+        if src.platform == "proxmox":
+            from . import pvesource
+
+            saved = pvesource.capture_network(src, spec)
+            if saved:
+                from . import netkeep
+
+                rep.network = saved
+                if netkeep.static_adapters(saved):
+                    rep.notes.append("Static IP settings to enter again in the new VM: " + netkeep.describe(saved))
+                    ev.log("Static IP settings read inside Windows: " + netkeep.describe(saved), "ok")
         if spec.power_state != "off":
             ev.stage(f"Shutting down {spec.name} on the source")
-            src.shutdown(spec.name)
+            if src.platform == "proxmox":
+                pvesource.shutdown(src, spec)
+            else:
+                src.shutdown(spec.name)
+            we_stopped = True
         spec.name = final_name(spec.name, opt.new_name, dst.platform)
         if dst.platform == "proxmox":
             _run_proxmox(src, dst, spec, opt, ev, rep)
@@ -507,10 +566,20 @@ def run(src, dst, vm_name: str, opt: Options, ev: Events | None = None) -> Repor
         else:
             rep.result = "success"
             ev.log("Migration finished", "ok")
+        if src.platform == "proxmox":
+            rep.notes.insert(0, f"The VM on Proxmox ({spec.ident}) is unchanged and switched off. Don't start it while "
+                                "the new VM is on the same network: they share a name and MAC address. Delete it only "
+                                "when the new VM has proven itself")
+            for note in rep.notes:
+                ev.log(note, "warn")
     except Exception as exc:  # noqa: BLE001
         cancelled = isinstance(exc, Cancelled)
         rep.result = "cancelled" if cancelled else "failed"
         rep.error = str(exc)
+        if we_stopped and src.platform == "proxmox":
+            # said plainly, so a VM is never left off without a word (the lesson of VM 115)
+            rep.error += (f" | {vm_name} was shut down for the copy and is still off on Proxmox, unchanged: start it "
+                          "there if you need it back now. If you do, start a new migration later instead of Resume")
         ev.log(rep.error, "error")
         finished = [d for d in rep.disks if d.verified]
         if rep.vmid is not None and not cancelled and opt.keep_partial and finished:

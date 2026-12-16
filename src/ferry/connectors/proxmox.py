@@ -1,4 +1,4 @@
-"""Proxmox VE connector (destination side for phase 1).
+"""Proxmox VE connector: a destination for VMware migrations, and since 1.0 alpha 3 a source (see pvesource.py).
 
 REST API (proxmoxer) for inventory, storage and VM creation; SSH to the node
 for the heavy lifting (pulling disks, `qm disk import`, `qemu-img compare`).
@@ -13,7 +13,7 @@ import time
 from proxmoxer import ProxmoxAPI
 
 from ..config import Endpoint
-from ..models import Firmware, OSFamily, VMSpec
+from ..models import Firmware, VMSpec
 from ..sshrun import SSH
 from .base import Connector, StoragePool
 
@@ -192,30 +192,21 @@ class ProxmoxConnector(Connector):
 
     # ---- inventory ---------------------------------------------------------
     def list_vms(self) -> list[VMSpec]:
-        out = []
-        for vm in self.api.nodes(self.node).qemu.get():
-            out.append(
-                VMSpec(
-                    name=vm.get("name", str(vm["vmid"])),
-                    platform="proxmox",
-                    cpus=int(vm.get("cpus", 1)),
-                    cores_per_socket=int(vm.get("cpus", 1)),
-                    memory_mb=int(vm.get("maxmem", 0)) // (1024 * 1024),
-                    firmware=Firmware.BIOS,
-                    os_family=OSFamily.OTHER,
-                    guest_id="",
-                    power_state="on" if vm.get("status") == "running" else "off",
-                    has_snapshots=False,
-                    warnings=["Proxmox as a source arrives in phase 2"],
-                )
-            )
-        return out
+        """Every QEMU VM of the cluster, as a migration source (containers are not VMs and are left out)."""
+        from .. import pvesource
+
+        return pvesource.list_vms(self)
 
     def get_vm(self, name: str) -> VMSpec:
-        for vm in self.list_vms():
-            if vm.name == name:
-                return vm
-        raise LookupError(f"VM '{name}' not found on {self.ep.name}")
+        from .. import pvesource
+
+        return pvesource.get_vm(self, name)
+
+    def open_stream(self, disk):
+        """A reader over one disk of a stopped VM, first byte to last (read-only, through qemu-nbd on its node)."""
+        from .. import pvesource
+
+        return pvesource.open_stream(self, disk)
 
     def vm_exists(self, name: str) -> bool:
         return any(v.get("name") == name for v in self.api.cluster.resources.get(type="vm"))
