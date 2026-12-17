@@ -62,13 +62,13 @@ jobs:
           PATH=/tmp/bin:$PATH bash packaging/linux/build-appimage.sh "$VERSION"
       - name: Bundle for the snap job
         run: tar -C dist -czf ferry-linux-bundle.tar.gz Ferry
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-packages
           path: |
             dist/*.deb
             dist/*.AppImage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: linux-bundle, path: ferry-linux-bundle.tar.gz }
 
   snap:
@@ -81,7 +81,7 @@ jobs:
       - run: mkdir -p dist && tar -C dist -xzf ferry-linux-bundle.tar.gz
       - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1
         id: build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: snap, path: "${{ steps.build.outputs.snap }}" }
       - uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1
         if: startsWith(github.ref, 'refs/tags/v')
@@ -123,7 +123,7 @@ jobs:
         run: |
           choco install innosetup -y --no-progress   # Chocolatey verifies the package checksum
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" packaging\windows\ferry.iss
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-packages
           path: |
